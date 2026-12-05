@@ -89,7 +89,7 @@ Before using this project, ensure the following prerequisites are installed:
 
 ### Deployment
 
-To deploy the application as a Windows Service or on IIS, follow the CLI instructions available at [SQL Account CLI](https://github.com/beehexacorp/sql-Account-cli).
+To deploy the application as a Windows Service or on IIS, follow the CLI instructions available at [SQL Account CLI](https://github.com/beehexacorp/sql-account-cli).
 
 ### Local Development
 
@@ -123,8 +123,8 @@ To run the project locally for debugging and implementation:
 
 We welcome contributions to improve and extend this project.
 
-- **Fire a Ticket**: If you encounter any issues, feel free to fire a ticket on our [GitHub repository](https://github.com/beehexacorp/sql-Account-cli).
-- **Contact Support**: Reach out to our team at [support@hexasync.com](mailto:support@hexasync.com).
+- **Fire a Ticket**: If you encounter any issues, feel free to fire a ticket on our [GitHub repository](https://github.com/beehexacorp/sql-account-rest-api).
+- **Contact Support**: Reach out to our team at [hello@beehexa.com](mailto:hello@beehexa.com).
 - **Fork and Contribute**: You are welcome to fork the project, develop your features, and create pull requests (PRs) for review.
 
 ---
@@ -147,4 +147,10 @@ This project is maintained and contributed by the **HexaSync Team**.
 
 ## License
 
-This project is open-source. Contributions are highly encouraged!
+This project is released under the [MIT License](LICENSE). Contributions are highly encouraged!
+
+---
+
+## About and contact
+
+Developed by [Beehexa](https://www.beehexa.com/). Questions and feedback: [hello@beehexa.com](mailto:hello@beehexa.com).
