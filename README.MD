@@ -154,3 +154,5 @@ This project is released under the [MIT License](LICENSE). Contributions are hig
 ## About and contact
 
 Developed by [Beehexa](https://www.beehexa.com/). Questions and feedback: [hello@beehexa.com](mailto:hello@beehexa.com).
+
+Docs and more open-source projects: [SQL Account REST API on beehexa.com](https://www.beehexa.com/resources/open-source/sql-account-rest-api/).
