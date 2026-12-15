@@ -4,6 +4,7 @@ using System.Xml;
 using System.Reflection;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using System.Text;
 using System.Text.Json;
 using System.ComponentModel.DataAnnotations;
 using SqlAccountRestAPI.Core;
@@ -78,7 +79,7 @@ public class SqlAccountBizObjectHelper
                 var field = mainDataset.Findfield(prop.Key);
                 if (field != null)
                 {
-                    field.value = prop.Value?.ToString();
+                    field.value = ToFieldValue(field, prop.Key, prop.Value);
                 }
                 else if (prop.Value is JsonElement jsonElement && jsonElement.ValueKind == JsonValueKind.Array)
                 {
@@ -152,7 +153,7 @@ public class SqlAccountBizObjectHelper
                 var field = lCdsDataSet.Findfield(prop.Key);
                 if (field != null)
                 {
-                    field.value = prop.Value?.ToString();
+                    field.value = ToFieldValue(field, prop.Key, prop.Value);
                 }
             }
             lCdsDataSet.Post();
@@ -292,7 +293,7 @@ public class SqlAccountBizObjectHelper
                     var field = mainDataset.Findfield(prop.Key);
                     if (field != null)
                     {
-                        field.value = prop.Value?.ToString();
+                        field.value = ToFieldValue(field, prop.Key, prop.Value);
                     }
                     else if (prop.Value is JsonElement jsonElement && jsonElement.ValueKind == JsonValueKind.Array)
                     {
@@ -335,10 +336,54 @@ public class SqlAccountBizObjectHelper
                 var field = lCdsDataSet.Findfield(prop.Key);
                 if (field != null)
                 {
-                    field.value = prop.Value?.ToString();
+                    field.value = ToFieldValue(field, prop.Key, prop.Value);
                 }
             }
             lCdsDataSet.Post();
         }
+    }
+
+    // Delphi TFieldType values of the blob fields (ftBlob, ftMemo, ftGraphic, ftFmtMemo, ftWideMemo).
+    private static readonly HashSet<int> BlobFieldTypes = new() { 15, 16, 17, 18, 39 };
+    private const int GraphicFieldType = 17;
+    private static readonly string[] BlobFieldNames = { "NOTE", "PICTURE" };
+
+    /**
+    Blob fields (e.g. NOTE, PICTURE) must get a byte array: a .NET string reaches the COM field
+    as a UTF-16 BSTR and is stored as UTF-16 bytes. Picture fields take base64 (optionally a
+    data URL) and are stored decoded; other blob fields store the text as UTF-8.
+    */
+    private static object? ToFieldValue(dynamic field, string fieldName, object? value)
+    {
+        var text = value?.ToString();
+        if (text == null)
+            return null;
+
+        int? dataType = null;
+        try
+        {
+            dataType = Convert.ToInt32(field.DataType);
+        }
+        catch
+        {
+            // DataType is not exposed by every SQL Account version; fall back to the field name.
+        }
+        var name = fieldName.ToUpperInvariant();
+        var isBlob = dataType.HasValue
+            ? BlobFieldTypes.Contains(dataType.Value)
+            : BlobFieldNames.Any(n => name.Contains(n));
+        if (!isBlob)
+            return text;
+
+        if (dataType == GraphicFieldType || name.Contains("PICTURE"))
+        {
+            var base64 = text.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && text.Contains(',')
+                ? text[(text.IndexOf(',') + 1)..]
+                : text;
+            var bytes = new byte[base64.Length];
+            if (Convert.TryFromBase64String(base64.Trim(), bytes, out var length))
+                return bytes[..length];
+        }
+        return Encoding.UTF8.GetBytes(text);
     }
 }
