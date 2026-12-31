@@ -1,10 +1,13 @@
-# Firebird restart test for API self-recovery (story 1.1). Reads only; test company only.
+# Lost database connection test for API self-recovery (story 1.1). Reads only; test company only.
+# Default: restart the Firebird service. -KillConnection: end only the Firebird process of our own connection
+# (Firebird in Classic mode has one process per connection); the main Firebird process keeps running.
 # -ApiStyle: log in again with Login(user, password), as the API does. The first login always names the test company.
 param(
   [Parameter(Mandatory)][string]$Dcf,
   [Parameter(Mandatory)][string]$Fdb,
   [Parameter(Mandatory)][string]$FirebirdService,
-  [switch]$ApiStyle
+  [switch]$ApiStyle,
+  [switch]$KillConnection
 )
 $ErrorActionPreference = 'Stop'
 
@@ -18,6 +21,10 @@ function FirebirdPid {
   $s = Get-CimInstance Win32_Service | Where-Object { $_.Name -eq $FirebirdService }
   if (-not $s) { throw 'Khong thay service Firebird.' }
   [int]$s.ProcessId
+}
+# Classic mode: the children of the main firebird.exe, one per connection.
+function Workers([int]$main) {
+  @(Get-CimInstance Win32_Process -Filter "Name='firebird.exe' AND ParentProcessId=$main" | ForEach-Object { [int]$_.ProcessId })
 }
 function Err($e) {
   $x = $e.Exception
@@ -67,6 +74,10 @@ if (SqlaccPids) { throw 'SQLACC dang chay. Dung lai.' }
 if (Get-Process SqlAccountRestAPI -ErrorAction SilentlyContinue) { throw 'API dang chay. Dung lai.' }
 $before = FirebirdPid
 if ($before -eq 0) { throw 'Service Firebird chua chay.' }
+if ($KillConnection) {
+  if ((Get-Process -Id $before).ProcessName -ne 'firebird') { throw 'Service nay khong chay firebird.exe truc tiep (co the la Guardian). Dung lai.' }
+  if (@(Workers $before).Count -gt 0) { throw 'Dang co ket noi khac toi Firebird. Dung lai.' }
+}
 
 $user = Read-Host 'User cong ty THU'
 $sec = Read-Host 'Mat khau cong ty THU' -AsSecureString
@@ -85,10 +96,19 @@ try {
   $company = CompanyId $app
   Log "Doc duoc ten database: $($null -ne $company)"
 
-  Restart-Service $FirebirdService
-  $after = FirebirdPid
-  if ($after -eq 0 -or $after -eq $before) { $result = 'DUNG: PID Firebird khong doi'; return }
-  Log "2 Firebird da khoi dong lai | pid $before -> $after"
+  if ($KillConnection) {
+    $w = @(Workers $before)
+    if ($w.Count -eq 0) { $result = 'DUNG: khong thay tien trinh rieng cua ket noi, Firebird khong o che do Classic'; return }
+    Stop-Process -Id $w -Force
+    Start-Sleep 2
+    if ((FirebirdPid) -ne $before) { $result = 'DUNG: Firebird chinh cung bi khoi dong lai'; return }
+    Log "2 Da tat tien trinh cua ket noi | pid $($w -join ',') | Firebird chinh van la $before"
+  } else {
+    Restart-Service $FirebirdService
+    $after = FirebirdPid
+    if ($after -eq 0 -or $after -eq $before) { $result = 'DUNG: PID Firebird khong doi'; return }
+    Log "2 Firebird da khoi dong lai | pid $before -> $after"
+  }
 
   foreach ($i in 1..4) { Probe $app "3.$i phien cu"; Start-Sleep 15 }
   if ($ok) {
