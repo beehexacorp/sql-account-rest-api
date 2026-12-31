@@ -24,23 +24,37 @@ public static class ConsoleScreen
     public static bool UseColor() =>
         !Console.IsOutputRedirected && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("NO_COLOR"));
 
-    /// <summary>Vietnamese prints correctly in cmd.exe only with UTF-8 output; set it when it is not set yet.</summary>
-    public static void EnsureUtf8()
+    /// <summary>Vietnamese prints correctly in cmd.exe only with UTF-8 output; set it when it is not set yet.
+    /// Dispose restores the original encoding (the cmd window must not stay on 65001); never throws.</summary>
+    public static IDisposable EnsureUtf8() => EnsureUtf8(() => Console.OutputEncoding, e => Console.OutputEncoding = e);
+
+    public static IDisposable EnsureUtf8(Func<Encoding> get, Action<Encoding> set)
     {
-        try { if (Console.OutputEncoding.CodePage != 65001) Console.OutputEncoding = new UTF8Encoding(false); }
-        catch (Exception) { /* keep the current encoding */ }
+        Encoding? original = null;
+        try
+        {
+            var current = get();
+            if (current.CodePage != 65001) { set(new UTF8Encoding(false)); original = current; }
+        }
+        catch (Exception) { original = null; /* keep the current encoding */ }
+        return new Restore(original, set);
+    }
+
+    private sealed class Restore(Encoding? original, Action<Encoding> set) : IDisposable
+    {
+        private bool _done;
+        public void Dispose()
+        {
+            if (_done || original is null) return;
+            _done = true;
+            try { set(original); } catch (Exception) { /* never throw */ }
+        }
     }
 
     public static void Write(TextWriter w, CheckResult r, int width, bool color, string? header = null)
     {
         width = Math.Max(40, width - 1); // the last column wraps in cmd.exe
         var d = r.Diagnosis;
-        if (header is not null) Line(w, header, width);
-        Line(w, ReportBuilder.Verdict(d), width);
-        Line(w, $"Mã / Code: {d.Primary.Code}  Tầng / Layer: {d.Primary.Layer}", width);
-        Line(w, "Nên làm / What to do: " + ReportBuilder.WhatToDo(d.Primary.Code), width);
-        w.WriteLine();
-
         var rows = StatusRows.Build(r);
         var nameWidth = Math.Min(30, rows.Max(x => x.Name.Length));
         foreach (var row in rows)
@@ -73,6 +87,13 @@ public static class ConsoleScreen
             Line(w, "Cảnh báo / Warnings:", width);
             foreach (var x in r.Warnings) Item(w, x, width);
         }
+
+        // Verdict block last, so a short window (cmd default: 30 lines) keeps it on screen.
+        w.WriteLine();
+        Line(w, ReportBuilder.Verdict(d), width);
+        Line(w, $"Mã / Code: {d.Primary.Code}  Tầng / Layer: {d.Primary.Layer}", width);
+        Line(w, "Nên làm / What to do: " + ReportBuilder.WhatToDo(d.Primary.Code), width);
+        if (header is not null) Line(w, header, width);
     }
 
     private static void WriteColored(TextWriter w, string label, RowStatus status)

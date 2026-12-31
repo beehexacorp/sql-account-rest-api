@@ -207,8 +207,66 @@ public class Story15EvidenceTests
         Assert.Equal(RowStatus.Warn, Row(failing, "SQLACC → Firebird TCP").Status);
 
         var healthy = Story15Tests.Result(s, new() { Fx.Ok(Fx.At(9, 0)) });
-        Assert.Equal(RowStatus.Ok, Row(healthy, "SQLACC → Firebird TCP").Status);
+        var row = Row(healthy, "SQLACC → Firebird TCP");
+        Assert.Equal(RowStatus.NotApplicable, row.Status);
+        Assert.Contains("normal with embedded Firebird or when SQLACC is not running", row.Text);
+
+        s.SqlaccTcp = Fact<List<TcpConnection>>.Of(new() { new(1111, "x", 50000, "y", 443, "ESTABLISHED") }); // not Firebird
+        var other = Row(Story15Tests.Result(s, new() { Fx.Ok(Fx.At(9, 0)) }), "SQLACC → Firebird TCP");
+        Assert.Equal(RowStatus.NotApplicable, other.Status);
+        Assert.Contains("PID 1111 → port 443 ESTABLISHED", other.Text);
 
         Assert.Equal(RowStatus.Fail, Row(Story15Tests.Result(Story15Tests.DatabaseLost(), Failing), "SQLACC → Firebird TCP").Status);
+    }
+}
+
+public class Story15LayoutTests
+{
+    [Fact]
+    public void Verdict_block_and_time_line_are_printed_once_at_the_end_before_the_report_path()
+    {
+        var r = Story15Tests.Result(Fx.Healthy(Fx.At(9, 10)), new() { Fx.Ok(Fx.At(9, 0)) });
+        var w = new StringWriter();
+        ConsoleScreen.Write(w, r, 100, color: false, header: "Kiểm tra lúc / Checked at 09:10:00");
+        var lines = w.ToString().TrimEnd().Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        var verdict = ReportBuilder.Verdict(r.Diagnosis);
+        Assert.Single(lines, l => verdict.StartsWith(l) && l.Length > 0);
+        Assert.StartsWith("Kiểm tra lúc", lines[^1]);
+        Assert.StartsWith("Nên làm", lines[^2]);
+        Assert.True(lines.FindIndex(l => l.StartsWith("[")) < lines.FindIndex(l => verdict.StartsWith(l) && l.Length > 0));
+        Assert.Equal("", lines[lines.FindIndex(l => verdict.StartsWith(l) && l.Length > 0) - 1]);
+    }
+
+    [Fact]
+    public async Task Report_path_line_stays_after_the_verdict()
+    {
+        var dir = Fx.TempDir();
+        try
+        {
+            var w = new StringWriter();
+            var settings = new Settings { DataDir = Path.Combine(dir, "d"), OutputPath = Path.Combine(dir, "r.html") };
+            await Program.CheckOnceAsync(settings, null, w, false, default,
+                run: (_, _, _) => Task.FromResult(Story15Tests.Result(Fx.Healthy(Fx.At(9, 10)), new() { Fx.Ok(Fx.At(9, 0)) })), color: false);
+            var lines = w.ToString().TrimEnd().Split('\n');
+            Assert.StartsWith("Báo cáo / Report:", lines[^1]);
+            Assert.StartsWith("Nên làm", lines[^2]);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Utf8_is_set_and_the_original_encoding_restored_without_throwing()
+    {
+        System.Text.Encoding current = System.Text.Encoding.Latin1;
+        using (ConsoleScreen.EnsureUtf8(() => current, e => current = e))
+            Assert.Equal(65001, current.CodePage);
+        Assert.Equal(System.Text.Encoding.Latin1.CodePage, current.CodePage);
+
+        // Already UTF-8: nothing to restore. A setter that throws on restore must not throw.
+        var setCalls = 0;
+        var d = ConsoleScreen.EnsureUtf8(() => System.Text.Encoding.Latin1, _ => { if (++setCalls == 2) throw new IOException(); });
+        d.Dispose(); d.Dispose();
+        Assert.Equal(2, setCalls);
+        ConsoleScreen.EnsureUtf8(() => throw new IOException(), _ => { }).Dispose();
     }
 }

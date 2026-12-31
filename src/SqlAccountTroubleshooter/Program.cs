@@ -62,7 +62,7 @@ public static class Program
                 }
                 case "check":
                 {
-                    ConsoleScreen.EnsureUtf8();
+                    using var encoding = ConsoleScreen.EnsureUtf8(); // restored on exit, Ctrl+C or exception
                     if (settings.ProbeQuery)
                         Console.WriteLine("CẢNH BÁO / WARNING: --probe-query gửi một truy vấn SELECT qua API; chính API có thể mở hoặc đóng SQL Account (SQLACC). / sends one SELECT through the API; the API itself may start or close SQL Account (SQLACC).");
                     // Double-click: re-check every 60 s on an interactive console; redirected output checks once.

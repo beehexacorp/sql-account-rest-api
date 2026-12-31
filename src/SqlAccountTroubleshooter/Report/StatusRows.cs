@@ -134,7 +134,11 @@ public static class StatusRows
                 : string.Join(", ", s.SqlaccTcp.Value!.Select(c => $"PID {c.OwnerPid} → port {c.RemotePort} {c.State}"));
             var st = code == DiagnosisCode.DB_SESSION_STALE ? RowStatus.Fail
                 : !connected && r.Diagnosis.FailureStart is not null ? RowStatus.Warn
+                : !connected ? RowStatus.NotApplicable
                 : RowStatus.Ok;
+            if (st == RowStatus.NotApplicable)
+                list = (s.SqlaccTcp.Value!.Count == 0 ? "" : list + "; ") +
+                       "no TCP connection now (normal with embedded Firebird or when SQLACC is not running)";
             Add("SQLACC → Firebird TCP", st, code == DiagnosisCode.DB_SESSION_STALE ? $"database session is stale (see verdict); {list}" : list);
         }
 

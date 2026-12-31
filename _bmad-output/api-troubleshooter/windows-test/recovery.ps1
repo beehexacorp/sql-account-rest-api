@@ -102,7 +102,7 @@ try {
   $app = New-Object -ComObject SQLAcc.BizApp
   Probe $app '4a chua Login'
   if (-not $ok) { Login $app $ApiStyle.IsPresent; Probe $app '4b sau Login' }
-  if ($ok) { SameCompany $app; $result = if ($company -and -not $same) { 'DUNG: sau muc 1 vao cong ty KHAC' } elseif (OnServer) { 'MUC 1 DU' } else { 'DUNG: sau muc 1 tcp3050=0, co the vao nham cong ty' }; return }
+  if ($ok) { SameCompany $app; $result = if ($company -and -not $same) { 'DUNG: sau muc 1 vao cong ty KHAC hoac khong xac nhan duoc cong ty' } elseif (OnServer) { 'MUC 1 DU' } else { 'DUNG: sau muc 1 tcp3050=0, co the vao nham cong ty' }; return }
 
   Log '5 MUC 2: dong SQLACC do script nay mo'
   $app = $null; Collect
@@ -112,7 +112,7 @@ try {
   Login $app $ApiStyle.IsPresent
   Probe $app '5 sau khi dong'
   if ($ok) { SameCompany $app }
-  $result = if (-not $ok) { 'MUC 2 KHONG DU' } elseif ($company -and -not $same) { 'DUNG: sau muc 2 vao cong ty KHAC' } elseif (OnServer) { 'CAN MUC 2' } else { 'DUNG: sau muc 2 tcp3050=0, co the vao nham cong ty' }
+  $result = if (-not $ok) { 'MUC 2 KHONG DU' } elseif ($company -and -not $same) { 'DUNG: sau muc 2 vao cong ty KHAC hoac khong xac nhan duoc cong ty' } elseif (OnServer) { 'CAN MUC 2' } else { 'DUNG: sau muc 2 tcp3050=0, co the vao nham cong ty' }
 }
 finally {
   $pass = $null
