@@ -133,6 +133,12 @@ public static class Rules
         if (s.Sqlacc.Is(l => l.Count == 0))
             return new(DiagnosisCode.SQLACC_NOT_RUNNING, Confidence.Likely, "SQLACC", ev.Append("No SQLACC process is running").ToList());
 
+        if (s.IsEmbedded)
+            // No server, port or session to go stale: FIREBIRD_DOWN, PORT_UNREACHABLE and DB_SESSION_STALE do not apply.
+            return new(DiagnosisCode.UNKNOWN, Confidence.Unclear, layer, ev
+                .Append("The database runs inside SQL Account (embedded Firebird: engine DLL loaded in SQLACC, no TCP connection to a Firebird port)")
+                .Append("This error text normally comes from a client/server connection, so its cause here is not known").ToList());
+
         if (!s.FirebirdAnswers.Known)
             return new(DiagnosisCode.UNKNOWN, Confidence.Unclear, layer, ev.Append($"Firebird handshake not available: {s.FirebirdAnswers.UnknownReason}").ToList());
 
@@ -238,15 +244,21 @@ public static class Rules
     {
         var list = new List<string>();
         void Add<T>(string name, Fact<T> f) { if (!f.Known) list.Add($"{name}: {f.UnknownReason}"); }
-        if (!apiLogRead) list.Add("API log: not found or not readable");
+        if (!apiLogRead) list.Add("API log: not found or not readable (run as Administrator, or pass --log-dir <folder>)");
         Add("Tunnel (cloudflared)", s.Tunnel);
         Add("API process", s.ApiProcessRunning);
         Add("API endpoint", s.ApiResponds);
         Add("COM registration", s.ComRegistered);
         Add("SQLACC processes", s.Sqlacc);
-        Add("SQLACC TCP connections", s.SqlaccTcp);
-        Add("Firebird services", s.FirebirdServices);
-        Add("Firebird handshake", s.FirebirdAnswers);
+        if (!s.IsEmbedded) // embedded: no server, port or TCP to check (not applicable, not "could not check")
+        {
+            Add("SQLACC TCP connections", s.SqlaccTcp);
+            Add("Firebird services", s.FirebirdServices);
+            Add("Firebird handshake", s.FirebirdAnswers);
+        }
+        // Location matters only when no SQLACC→Firebird connection is visible (else client/server is already shown).
+        if (!s.IsEmbedded && !s.SqlaccTcp.Is(l => l.Any(c => c.IsEstablished && c.RemotePort == s.FirebirdPort)))
+            Add("Firebird location (embedded or server)", s.FirebirdEmbedded);
         Add("Boot time", s.BootTime);
         Add("Disks", s.Disks);
         Add("Memory", s.MemoryAvailablePercent);

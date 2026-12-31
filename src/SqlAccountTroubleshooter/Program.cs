@@ -58,6 +58,7 @@ public static class Program
                         Console.WriteLine("CẢNH BÁO / WARNING: --probe-query gửi một truy vấn SELECT qua API; chính API có thể mở hoặc đóng SQL Account (SQLACC). / sends one SELECT through the API; the API itself may start or close SQL Account (SQLACC).");
                     var result = await RunCheckAsync(settings, settingsError, CancellationToken.None);
                     Console.WriteLine(ReportBuilder.Verdict(result.Diagnosis));
+                    if (result.Warnings.Contains(NoLogHint)) Console.WriteLine(NoLogHint);
                     string path;
                     if (command == "export")
                     {
@@ -178,6 +179,8 @@ public static class Program
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
+    public const string NoLogHint = "API log not found: run as Administrator, or pass --log-dir <folder>";
+
     public sealed record ApiLogRead(string? Dir, List<ApiEvent> Events, List<string> Warnings, DateTimeOffset? FirstReadable);
 
     /// <summary>Reads the window; if a connection/login failure is unresolved and no data query succeeded in the window, reads older files back to a success.</summary>
@@ -186,7 +189,11 @@ public static class Program
         var warnings = new List<string>();
         var dirs = settings.LogDir is not null ? new[] { settings.LogDir }.Concat(logDirs) : logDirs;
         var logDir = ApiInstall.PickLogDir(dirs);
-        if (logDir is null) return new(null, new(), warnings, null);
+        if (logDir is null)
+        {
+            warnings.Add(NoLogHint); // never print a folder we guessed
+            return new(null, new(), warnings, null);
+        }
         var reader = new ApiLogReader(logDir);
         var all = reader.ReadAll(windowStart.LocalDateTime);
         var events = all.Where(e => e.Time >= windowStart).ToList();

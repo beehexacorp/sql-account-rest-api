@@ -62,8 +62,45 @@ public sealed partial class WindowsCollector : ISystemCollector
             var pids = s.Sqlacc.Value!.Select(p => p.Pid).ToHashSet();
             s.SqlaccTcp = Fact<List<TcpConnection>>.Of(tcp.Value!.Where(c => pids.Contains(c.OwnerPid) && c.State != "LISTEN").ToList());
         }
+        DetectEmbedded(s);
         ResolveFirebirdTarget(s, tcp);
+        RememberedApi = ApiInstall.NextMemory(RememberedApi, s.ApiProcessRunning.Is(r => r), install, RunningApi()?.Dir);
         return s;
+    }
+
+    /// <summary>Embedded = an engine1x.dll loaded in SQLACC and no SQLACC TCP connection to a Firebird port; never inferred from a missing server.</summary>
+    private void DetectEmbedded(Snapshot s)
+    {
+        _engineModule = null;
+        _sqlaccDirs = s.Sqlacc.Known
+            ? s.Sqlacc.Value!.Select(p => { try { return Native.ProcessImagePath(p.Pid); } catch (Exception) { return null; } })
+                .Where(x => x is not null).Select(x => Path.GetDirectoryName(x!)!).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+            : new();
+        if (!s.Sqlacc.Known) { s.FirebirdEmbedded = Fact<bool>.Unknown("SQLACC processes unknown"); return; }
+        if (s.Sqlacc.Value!.Count == 0) { s.FirebirdEmbedded = Fact<bool>.Unknown("SQLACC is not running"); return; }
+        bool? loaded = false;
+        foreach (var p in s.Sqlacc.Value!)
+        {
+            List<string>? mods;
+            try { mods = Native.LoadedModules(p.Pid); } catch (Exception) { mods = null; }
+            if (mods is null) { loaded ??= null; if (loaded == false) loaded = null; continue; }
+            var engine = mods.FirstOrDefault(EmbeddedFirebird.IsEngineModule);
+            if (engine is not null) { loaded = true; _engineModule = engine; break; }
+        }
+        s.FirebirdEmbedded = EmbeddedFirebird.Decide(loaded, s.SqlaccTcp.Known ? s.SqlaccTcp.Value : null,
+            _settings.FirebirdPort ?? Settings.DefaultFirebirdPort,
+            engineBesideSqlacc: _sqlaccDirs.SelectMany(EmbeddedFirebird.FoldersBeside).Any(EmbeddedFirebird.HasEngineDll));
+        if (!s.FirebirdEmbedded.Is(e => e)) _engineModule = null;
+    }
+
+    /// <summary>The running SqlAccountRestAPI process: PID and folder (QueryFullProcessImageName, least right). Memory only.</summary>
+    private static (int Pid, string? Dir)? RunningApi()
+    {
+        var procs = Process.GetProcessesByName("SqlAccountRestAPI");
+        if (procs.Length == 0) return null;
+        string? path = null;
+        try { path = Native.ProcessImagePath(procs[0].Id); } catch (Exception) { }
+        return (procs[0].Id, path is null ? null : Path.GetDirectoryName(path));
     }
 
     public async Task<Snapshot> FullAsync(DateTimeOffset eventsSince, CancellationToken ct)
@@ -75,7 +112,9 @@ public sealed partial class WindowsCollector : ISystemCollector
         var notes = new List<string>();
         var eventsTask = Guard.Run(TimeSpan.FromSeconds(40), () => Events(window, fbNames, install, notes), ct);
         var target = _firebirdHost;
-        var handshakeTask = target is null
+        var handshakeTask = s.IsEmbedded
+            ? Task.FromResult(Fact<bool>.Unknown("not applicable: the database runs inside SQL Account (embedded Firebird)"))
+            : target is null
             ? Task.FromResult(Fact<bool>.Unknown("database host unknown: no SQLACC connection observed and no local Firebird service; set FirebirdHost in settings"))
             : FirebirdHandshake.TryAsync(target, s.FirebirdPort, TimeSpan.FromSeconds(5), ct);
         var probeTask = _settings.ProbeQuery ? ProbeQuery(s, ct) : Task.FromResult(s.ProbeQuerySucceeded);
@@ -94,6 +133,14 @@ public sealed partial class WindowsCollector : ISystemCollector
     public string? RememberedEndpoint { get; set; }
     /// <summary>"host:port" of an ESTABLISHED SQLACC→Firebird connection seen in the last sample, for the watch to remember.</summary>
     public string? LastObservedEndpoint { get; private set; }
+
+    public ApiMemory? RememberedApi { get; set; }
+    /// <summary>Path of the Firebird engine module loaded in SQLACC (embedded case), for firebird.log. Memory only.</summary>
+    private string? _engineModule;
+    /// <summary>SQLACC image folders (limited query, no admin needed). Memory only.</summary>
+    private List<string> _sqlaccDirs = new();
+    /// <summary>True when an API process runs but its image path could not be read with this account.</summary>
+    private bool _apiPathUnreadable;
 
     public IReadOnlyList<string> CandidateLogDirs()
     {
@@ -176,7 +223,7 @@ public sealed partial class WindowsCollector : ISystemCollector
         }
         static string? SafeDir(Process p)
         {
-            try { return Path.GetDirectoryName(p.MainModule?.FileName); } catch (Exception) { return null; }
+            try { return Native.ProcessImagePath(p.Id) is { } exe ? Path.GetDirectoryName(exe) : null; } catch (Exception) { return null; }
         }
     }
 
@@ -232,6 +279,7 @@ public sealed partial class WindowsCollector : ISystemCollector
         }
         var sites = IisSites();
         install = ApiInstall.Choose(candidates, c => InstallExists(c, sites));
+        var configIsStale = ApiInstall.IsStale(install, c => InstallExists(c, sites));
         // 2. A service whose ImagePath is the API executable.
         if (install is null)
         {
@@ -249,14 +297,13 @@ public sealed partial class WindowsCollector : ISystemCollector
             foreach (var site in sites)
                 if (File.Exists(Path.Combine(site.PhysicalPath, "SqlAccountRestAPI.dll")) || File.Exists(Path.Combine(site.PhysicalPath, "SqlAccountRestAPI.exe")))
                 { install = new ApiInstall("IIS", site.PhysicalPath, Settings.DefaultApiPort, null, site.AppPool, null); break; }
-        // 4. A running API process started at logon.
-        if (install is null)
-            foreach (var p in Process.GetProcessesByName("SqlAccountRestAPI"))
-            {
-                try { install = new ApiInstall("WindowsStartup", Path.GetDirectoryName(p.MainModule?.FileName), Settings.DefaultApiPort, null, null, null); break; }
-                catch (Exception) { }
-            }
-        return install is null ? null : ResolvePort(install, sites);
+        // 4. A running API process: its folder beats a configuration that points elsewhere (no command line is read).
+        var running = RunningApi();
+        _apiPathUnreadable = running is { Dir: null };
+        install = ApiInstall.PreferRunning(running?.Dir, install, candidates.Select(c => c.Item1));
+        // 5. Nothing found, or only a stale CLI config while the API is stopped: the hand-run install this watch saw.
+        install = ApiInstall.ResolveRemembered(install, RememberedApi, apiRunning: running is not null, locatedIsStaleConfig: configIsStale);
+        return install is null ? null : ResolvePort(install, sites, running?.Pid);
     }
 
     private static List<IisConfig.Site> IisSites()
@@ -278,35 +325,38 @@ public sealed partial class WindowsCollector : ISystemCollector
     };
 
     /// <summary>Port precedence: setting, service ImagePath first argument (args[0] in the API), CLI PORT, appsettings Kestrel:Port.</summary>
-    private ApiInstall ResolvePort(ApiInstall install, List<IisConfig.Site> sites)
+    private ApiInstall ResolvePort(ApiInstall install, List<IisConfig.Site> sites, int? apiPid)
     {
-        if (_settings.ApiPort is { } setPort) return install with { Port = setPort, PortFromEvidence = true };
-        if (install.Deployment == "IIS")
+        var isIis = install.Deployment == "IIS";
+        var site = isIis ? MatchSite(install, sites) : null;
+        if (isIis) install = install with { AppPoolName = install.AppPoolName ?? site?.AppPool };
+        int? listen = null, serviceArg = null, appSettings = null;
+        if (!isIis && _settings.ApiPort is null)
         {
-            // Behind IIS the site's binding is the port; Kestrel:Port in appsettings is not used.
-            var site = MatchSite(install, sites);
-            var pool = install.AppPoolName ?? site?.AppPool;
-            return site is { Port: { } bindingPort, Https: false } // an https-only port cannot be probed over http
-                ? install with { Port = bindingPort, PortFromEvidence = true, AppPoolName = pool }
-                : install with { PortFromEvidence = false, AppPoolName = pool };
+            if (apiPid is { } pid)
+                try { listen = ApiInstall.PortFromListen(Native.GetTcpTable(), pid); } catch (Exception) { }
+            if (listen is null && install.Deployment == "WindowsService" && install.ServiceName is not null &&
+                ServiceImagePath(install.ServiceName) is { } ip) // in memory only
+                serviceArg = ApiInstall.PortFromImagePath(ip);
+            if (listen is null && serviceArg is null && !install.PortFromEvidence)
+                try
+                {
+                    var file = install.InstallDir is null ? null : Path.Combine(install.InstallDir, "appsettings.json");
+                    if (file is not null && File.Exists(file)) appSettings = ApiInstall.PortFromAppSettings(File.ReadAllText(file));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
-        if (install.Deployment == "WindowsService" && install.ServiceName is not null &&
-            ServiceImagePath(install.ServiceName) is { } ip && ApiInstall.PortFromImagePath(ip) is { } argPort) // in memory only
-            return install with { Port = argPort, PortFromEvidence = true };
-        if (install.PortFromEvidence) return install;
-        try
-        {
-            var appsettings = install.InstallDir is null ? null : Path.Combine(install.InstallDir, "appsettings.json");
-            if (appsettings is not null && File.Exists(appsettings) && ApiInstall.PortFromAppSettings(File.ReadAllText(appsettings)) is { } cfgPort)
-                return install with { Port = cfgPort, PortFromEvidence = true };
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-        return install;
+        var port = ApiInstall.ChoosePort(_settings.ApiPort, isIis,
+            site is { Port: { } b, Https: false } ? b : null, // an https-only port cannot be probed over http
+            listen, serviceArg, install.PortFromEvidence ? install.Port : null, appSettings);
+        return port is { } p ? install with { Port = p, PortFromEvidence = true } : install with { PortFromEvidence = false };
     }
 
     private async Task FillApi(Snapshot s, ApiInstall? install, Fact<List<ServiceEntry>> services, CancellationToken ct)
     {
-        s.ApiDeployment = install?.Deployment is { } d ? Fact<string>.Of(d) : Fact<string>.Unknown("API installation not found (set LogDir/ApiPort in settings)");
+        s.ApiDeployment = install?.Deployment is { } d ? Fact<string>.Of(d)
+            : _apiPathUnreadable ? Fact<string>.Unknown("the API is running but this account may not read where it is installed (run as Administrator, or pass --log-dir <folder>)")
+            : Fact<string>.Unknown("API installation not found (run as Administrator, or pass --log-dir <folder>)");
         s.ApiProcessRunning = await Guard.Run(Short, () =>
         {
             var procs = Process.GetProcessesByName("SqlAccountRestAPI");
@@ -322,6 +372,7 @@ public sealed partial class WindowsCollector : ISystemCollector
                     }
                     return Fact<bool>.Of(state == ServiceRunState.Running);
                 case "WindowsStartup":
+                case "Manual": // a hand-run API this tool saw running; no service or IIS install explains it
                     return Fact<bool>.Of(false);
                 case "IIS":
                     if (install.AppPoolName is not null && AppPoolState(install.AppPoolName) is { } st) return Fact<bool>.Of(st == "Started");
@@ -412,6 +463,16 @@ public sealed partial class WindowsCollector : ISystemCollector
 
         string? host = null;
         int port = wantedPort;
+        if (s.IsEmbedded)
+        {
+            // Embedded: no server, port or host; never assume 127.0.0.1.
+            s.FirebirdTarget = FirebirdTargetSource.None;
+            _firebirdHost = null;
+            s.FirebirdServerPid = null;
+            s.LocalFirebirdListensElsewhere = false;
+            s.FirebirdIsLocal = Fact<bool>.Of(true);
+            return;
+        }
         if (_settings.FirebirdHost is not null) { host = _settings.FirebirdHost; s.FirebirdTarget = FirebirdTargetSource.Setting; }
         else if (observed is not null) { host = observed.RemoteAddress; port = observed.RemotePort; s.FirebirdTarget = FirebirdTargetSource.ObservedConnection; }
         else if (ParseEndpoint(RememberedEndpoint) is { } remembered) { (host, port) = remembered; s.FirebirdTarget = FirebirdTargetSource.RememberedConnection; }
@@ -483,11 +544,21 @@ public sealed partial class WindowsCollector : ISystemCollector
         return result.OrderBy(e => e.Time).ToList();
     }
 
-    private static List<FirebirdLogEntry> FirebirdLog(Snapshot s, DateTimeOffset since)
+    private List<FirebirdLogEntry> FirebirdLog(Snapshot s, DateTimeOffset since)
     {
-        if (!s.FirebirdServices.Known) throw new IOException("Firebird install unknown");
+        // Embedded (or probably embedded): beside the loaded engine module, then SQLACC's folder and its firebird* subfolders.
+        var embeddedDirs = new List<string?>();
+        if (_engineModule is not null) embeddedDirs.Add(EmbeddedFirebird.LogFolder(_engineModule));
+        if (!s.FirebirdServices.Is(l => l.Count > 0)) embeddedDirs.AddRange(_sqlaccDirs.SelectMany(EmbeddedFirebird.FoldersBeside));
+        if (embeddedDirs.Count > 0) return ReadFirebirdLog(embeddedDirs.Distinct(StringComparer.OrdinalIgnoreCase), since);
+        if (!s.FirebirdServices.Known) throw new UserReason("Firebird install unknown");
         var dirs = s.FirebirdServices.Value!.Select(f => f.InstallDir).Where(d => d is not null).Distinct().ToList();
-        if (dirs.Count == 0) throw new FileNotFoundException("no local Firebird install");
+        if (dirs.Count == 0) throw new UserReason("firebird.log not found (no local Firebird install)");
+        return ReadFirebirdLog(dirs!, since);
+    }
+
+    private static List<FirebirdLogEntry> ReadFirebirdLog(IEnumerable<string?> dirs, DateTimeOffset since)
+    {
         foreach (var dir in dirs)
         {
             var file = Path.Combine(dir!, "firebird.log");
@@ -498,7 +569,7 @@ public sealed partial class WindowsCollector : ISystemCollector
             var lines = reader.ReadToEnd().Split('\n').Select(l => l.TrimEnd('\r'));
             return FirebirdLogParser.Parse(lines, since, FirebirdHandshake.RecentAttempts);
         }
-        throw new FileNotFoundException("firebird.log not found");
+        throw new UserReason("firebird.log not found");
     }
 
     /// <summary>Optional `--probe-query`: one harmless SELECT through the API. Warned about in the CLI: the API may start or close SQL Account.</summary>

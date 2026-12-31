@@ -2,12 +2,13 @@ using System.Runtime.Versioning;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
+using SqlAccountTroubleshooter.Core;
 using SqlAccountTroubleshooter.Report;
 
 namespace SqlAccountTroubleshooter.Watch;
 
 /// <param name="FirebirdEndpoint">Last observed SQLACC→Firebird "host:port". Kept only in this admin-only folder, never in reports or exports.</param>
-public sealed record WatchState(string? LogFile, long Position, bool TcpSeen, string? FirebirdEndpoint = null);
+public sealed record WatchState(string? LogFile, long Position, bool TcpSeen, string? FirebirdEndpoint = null, ApiMemory? Api = null);
 
 public sealed class UntrustedFolderException(string reason) : Exception(reason)
 {

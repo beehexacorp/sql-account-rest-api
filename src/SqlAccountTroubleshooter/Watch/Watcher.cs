@@ -32,6 +32,8 @@ public sealed class Watcher
         detector.TcpSeen = state?.TcpSeen ?? false;
         var endpoint = state?.FirebirdEndpoint;
         _collector.RememberedEndpoint = endpoint;
+        _collector.RememberedApi = state?.Api;
+        var api = state?.Api; // a hand-run API seen before a watch restart
 
         var first = await _collector.SampleAsync(ct);
         detector.Recover(DateTimeOffset.Now, first.BootTime.Known ? first.BootTime.Value : null);
@@ -69,10 +71,11 @@ public sealed class Watcher
                     var snap = await _collector.SampleAsync(ct);
                     await detector.OnSampleAsync(Sample.From(snap), ct);
                     if (_collector.LastObservedEndpoint is { } seen) endpoint = _collector.RememberedEndpoint = seen;
+                    api = _collector.RememberedApi; // set, kept or cleared by the sample
                     nextSample = now + _options.SampleInterval;
                 }
                 detector.FlushIfDue(now);
-                _store.SaveState(new WatchState(reader?.CurrentFile, reader?.Position ?? 0, detector.TcpSeen, endpoint));
+                _store.SaveState(new WatchState(reader?.CurrentFile, reader?.Position ?? 0, detector.TcpSeen, endpoint, api));
 
                 if (now >= nextRetention)
                 {

@@ -141,4 +141,66 @@ internal static class Native
         }
         finally { Marshal.FreeHGlobal(buf); }
     }
+
+    // ---------- process image path and loaded modules (round 4) ----------
+
+    private sealed class SafeProcessHandle2 : Microsoft.Win32.SafeHandles.SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public SafeProcessHandle2() : base(true) { }
+        protected override bool ReleaseHandle() => CloseHandle(handle);
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle2 OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr h);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle2 h, int flags, char[] name, ref int size);
+
+    [DllImport("psapi.dll", SetLastError = true)]
+    private static extern bool EnumProcessModulesEx(SafeProcessHandle2 h, IntPtr[]? modules, int cb, out int needed, uint filter);
+
+    [DllImport("psapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern int GetModuleFileNameExW(SafeProcessHandle2 h, IntPtr module, char[] name, int size);
+
+    /// <summary>Executable path of a process with the least right (PROCESS_QUERY_LIMITED_INFORMATION). Never reported.</summary>
+    public static string? ProcessImagePath(int pid)
+    {
+        const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        using var h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h.IsInvalid) return null;
+        var buf = new char[32768];
+        var size = buf.Length;
+        return QueryFullProcessImageNameW(h, 0, buf, ref size) ? new string(buf, 0, size) : null;
+    }
+
+    /// <summary>
+    /// Paths of all modules loaded in a process, 32- or 64-bit (LIST_MODULES_ALL). Needs PROCESS_QUERY_INFORMATION |
+    /// PROCESS_VM_READ; access denied or any failure returns null (= unknown). Paths stay in memory only.
+    /// </summary>
+    public static List<string>? LoadedModules(int pid)
+    {
+        const uint PROCESS_QUERY_INFORMATION = 0x400, PROCESS_VM_READ = 0x10, LIST_MODULES_ALL = 0x3;
+        using var h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid);
+        if (h.IsInvalid) return null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            if (!EnumProcessModulesEx(h, null, 0, out var needed, LIST_MODULES_ALL) || needed <= 0) return null;
+            var count = needed / IntPtr.Size + 16; // margin: modules can load between the calls
+            var mods = new IntPtr[count];
+            if (!EnumProcessModulesEx(h, mods, count * IntPtr.Size, out var needed2, LIST_MODULES_ALL)) return null;
+            if (needed2 > count * IntPtr.Size) continue;
+            var list = new List<string>();
+            var name = new char[1024];
+            for (var i = 0; i < needed2 / IntPtr.Size; i++)
+            {
+                var len = GetModuleFileNameExW(h, mods[i], name, name.Length);
+                if (len > 0) list.Add(new string(name, 0, len));
+            }
+            return list;
+        }
+        return null;
+    }
 }

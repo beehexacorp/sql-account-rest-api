@@ -19,7 +19,16 @@ public interface ISystemCollector
 
     /// <summary>"host:port" of the SQLACC→Firebird connection seen in the last sample, or null.</summary>
     string? LastObservedEndpoint { get; }
+
+    /// <summary>
+    /// A hand-run API install the watch saw (state.json); its later absence means "not running". Each sample updates
+    /// it (ApiInstall.NextMemory): set for a running Manual API, cleared when seen under another deployment.
+    /// </summary>
+    ApiMemory? RememberedApi { get; set; }
 }
+
+/// <summary>A fixed, privacy-safe reason written by this tool (never a path or name); Guard shows its text as is.</summary>
+public sealed class UserReason(string reason) : Exception(reason);
 
 /// <summary>Runs one collector step with a timeout. A failure or denial becomes Unknown with a reason and never affects other steps.</summary>
 public static class Guard
@@ -30,6 +39,9 @@ public static class Guard
         {
             return await Task.Run(step, ct).WaitAsync(timeout, ct);
         }
+        catch (UserReason e) { return Fact<T>.Unknown(e.Message); }
+        catch (FileNotFoundException) { return Fact<T>.Unknown("file not found"); }
+        catch (DirectoryNotFoundException) { return Fact<T>.Unknown("folder not found"); }
         catch (TimeoutException) { return Fact<T>.Unknown($"timed out after {timeout.TotalSeconds:0}s"); }
         catch (UnauthorizedAccessException) { return Fact<T>.Unknown("access denied (run as Administrator)"); }
         catch (System.Security.SecurityException) { return Fact<T>.Unknown("access denied (run as Administrator)"); }
@@ -51,6 +63,7 @@ public sealed class UnsupportedCollector : ISystemCollector
     public IReadOnlyList<string> CandidateLogDirs() => Array.Empty<string>();
     public string? RememberedEndpoint { get; set; }
     public string? LastObservedEndpoint => null;
+    public ApiMemory? RememberedApi { get; set; }
 
     private static Snapshot Make()
     {

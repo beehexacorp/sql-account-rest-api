@@ -74,6 +74,13 @@ public sealed class Snapshot
     public Fact<bool> ProbeQuerySucceeded { get; set; } = Fact<bool>.Unknown("--probe-query not used");
     /// <summary>True when the API port came from evidence (service arguments, CLI config, appsettings, IIS binding or a setting).</summary>
     public bool ApiPortFromEvidence { get; set; }
+    /// <summary>
+    /// True: Firebird runs embedded in SQLACC (an engine1x.dll is loaded and SQLACC has no TCP connection to a Firebird
+    /// port). False: client/server. Unknown when modules could not be read: the database location is then unknown.
+    /// </summary>
+    public Fact<bool> FirebirdEmbedded { get; set; } = Fact<bool>.Unknown("not collected");
+    public bool IsEmbedded => FirebirdEmbedded.Is(e => e);
+
     /// <summary>True when the API's Windows service is positively gone (ERROR_SERVICE_DOES_NOT_EXIST).</summary>
     public bool ApiServiceUninstalled { get; set; }
     /// <summary>PID listening on the target Firebird port, when it is a local Firebird service; picks the right instance.</summary>

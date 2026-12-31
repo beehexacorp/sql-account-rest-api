@@ -152,10 +152,19 @@ public static class ReportBuilder
         Row(sb, "API (GET /swagger)", F(s.ApiResponds, v => v ? "answers" : "NO answer"));
         Row(sb, "COM SQLAcc.BizApp", F(s.ComRegistered, v => v ? "registered (object not created)" : "NOT registered"));
         Row(sb, "SQLACC", F(s.Sqlacc, v => v.Count == 0 ? "not running" : string.Join(", ", v.Select(p => $"PID {p.Pid} started {T(p.StartTime)}{(p.Responding == false ? " NOT responding" : "")}"))));
-        Row(sb, "SQLACC → Firebird TCP", F(s.SqlaccTcp, v => v.Count == 0 ? "no TCP connection" : string.Join(", ", v.Select(c => $"PID {c.OwnerPid} → port {c.RemotePort} {c.State}"))));
-        Row(sb, "Firebird service", F(s.FirebirdServices, v => v.Count == 0 ? "no Firebird service on this machine" : string.Join(", ", v.Select(f => $"{f.Label}: {f.State}{(f.StartTime is null ? "" : " since " + T(f.StartTime))}"))));
-        Row(sb, $"Firebird answers (port {s.FirebirdPort})", F(s.FirebirdAnswers, v => v ? "answers (the server responds; this does not prove the database file opens)" : "NO answer"));
-        Row(sb, "Database on this machine", F(s.FirebirdIsLocal, v => v ? "yes" : "no (another machine)"));
+        if (s.IsEmbedded)
+        {
+            const string na = "không áp dụng / not applicable: database chạy bên trong SQL Account / the database runs inside SQL Account (embedded Firebird)";
+            Row(sb, "Firebird", na);
+        }
+        else
+        {
+            Row(sb, "Firebird location", F(s.FirebirdEmbedded, v => v ? "embedded" : "server (client/server)"));
+            Row(sb, "SQLACC → Firebird TCP", F(s.SqlaccTcp, v => v.Count == 0 ? "no TCP connection" : string.Join(", ", v.Select(c => $"PID {c.OwnerPid} → port {c.RemotePort} {c.State}"))));
+            Row(sb, "Firebird service", F(s.FirebirdServices, v => v.Count == 0 ? "no Firebird service on this machine" : string.Join(", ", v.Select(f => $"{f.Label}: {f.State}{(f.StartTime is null ? "" : " since " + T(f.StartTime))}"))));
+            Row(sb, $"Firebird answers (port {s.FirebirdPort})", F(s.FirebirdAnswers, v => v ? "answers (the server responds; this does not prove the database file opens)" : "NO answer"));
+            Row(sb, "Database on this machine", F(s.FirebirdIsLocal, v => v ? "yes" : "no (another machine)"));
+        }
         Row(sb, "Probe query (--probe-query)", F(s.ProbeQuerySucceeded, v => v ? "succeeded" : "FAILED"));
         Row(sb, "Windows boot", F(s.BootTime, v => T(v)));
         Row(sb, "Disks", F(s.Disks, v => string.Join(", ", v.Select(x => $"{x.Drive} {x.FreeBytes / (1024 * 1024 * 1024.0):0.0} GB free"))));
