@@ -37,6 +37,22 @@ function Probe($a, $label) {
   } catch { $q = 'LOI ' + (Err $_) }
   Log "$label | IsLogin=$l | query=$q | pid=$((SqlaccPids) -join ',') | tcp3050=$(Tcp)"
 }
+# Database the session is really in. Kept in memory; only 'giong' / 'KHAC' / 'khong doc duoc' is printed.
+function CompanyId($a) {
+  try {
+    $d = $a.DBManager.NewDataSet('SELECT MON$DATABASE_NAME AS DBNAME FROM MON$DATABASE')
+    $d.First()
+    $v = [string]$d.FindField('DBNAME').AsString
+    Release $d
+    if ($v) { $v } else { $null }
+  } catch { Log "CompanyId: LOI $((Err $_) -replace '[A-Za-z]:\\\S+', '<duong dan>')" | Out-Host; $null }
+}
+function SameCompany($a) {
+  $now = CompanyId $a
+  $script:same = ($null -ne $company) -and ($now -eq $company)
+  $t = if ($null -eq $now -or $null -eq $company) { 'khong doc duoc' } elseif ($same) { 'giong' } else { 'KHAC' }
+  Log "Cong ty sau khi noi lai: $t"
+}
 function Login($a, [bool]$short) {
   $kind = if ($short) { '2 tham so' } else { '4 tham so' }
   try {
@@ -56,6 +72,8 @@ $user = Read-Host 'User cong ty THU'
 $sec = Read-Host 'Mat khau cong ty THU' -AsSecureString
 $pass = [System.Net.NetworkCredential]::new('', $sec).Password
 $app = $null
+$company = $null
+$same = $false
 $result = 'CHUA XONG'
 try {
   $start = Get-Date
@@ -64,6 +82,8 @@ try {
   Probe $app '1 truoc'
   if (-not $ok) { $result = 'DUNG: khong truy van duoc cong ty thu'; return }
   if (-not (OnServer)) { $result = 'DUNG: tcp3050=0, khong phai Firebird server'; return }
+  $company = CompanyId $app
+  Log "Doc duoc ten database: $($null -ne $company)"
 
   Restart-Service $FirebirdService
   $after = FirebirdPid
@@ -82,7 +102,7 @@ try {
   $app = New-Object -ComObject SQLAcc.BizApp
   Probe $app '4a chua Login'
   if (-not $ok) { Login $app $ApiStyle.IsPresent; Probe $app '4b sau Login' }
-  if ($ok) { $result = if (OnServer) { 'MUC 1 DU' } else { 'DUNG: sau muc 1 tcp3050=0, co the vao nham cong ty' }; return }
+  if ($ok) { SameCompany $app; $result = if ($company -and -not $same) { 'DUNG: sau muc 1 vao cong ty KHAC' } elseif (OnServer) { 'MUC 1 DU' } else { 'DUNG: sau muc 1 tcp3050=0, co the vao nham cong ty' }; return }
 
   Log '5 MUC 2: dong SQLACC do script nay mo'
   $app = $null; Collect
@@ -91,7 +111,8 @@ try {
   $app = New-Object -ComObject SQLAcc.BizApp
   Login $app $ApiStyle.IsPresent
   Probe $app '5 sau khi dong'
-  $result = if (-not $ok) { 'MUC 2 KHONG DU' } elseif (OnServer) { 'CAN MUC 2' } else { 'DUNG: sau muc 2 tcp3050=0, co the vao nham cong ty' }
+  if ($ok) { SameCompany $app }
+  $result = if (-not $ok) { 'MUC 2 KHONG DU' } elseif ($company -and -not $same) { 'DUNG: sau muc 2 vao cong ty KHAC' } elseif (OnServer) { 'CAN MUC 2' } else { 'DUNG: sau muc 2 tcp3050=0, co the vao nham cong ty' }
 }
 finally {
   $pass = $null
