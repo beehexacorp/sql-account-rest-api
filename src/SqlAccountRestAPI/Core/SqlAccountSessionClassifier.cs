@@ -4,12 +4,14 @@ namespace SqlAccountRestAPI.Core;
 
 /// <summary>
 /// Decides whether an error means the SQL Account session is lost (database connection or COM server gone).
-/// Unknown errors are not a lost session. The lists are provisional until story 1.1 confirms them on Windows.
+/// Unknown errors are not a lost session. The decision rests on the text: the HRESULT seen with it on Windows
+/// (0x8000FFFF, E_UNEXPECTED) is generic and does not count by itself.
 /// </summary>
 public static class SqlAccountSessionClassifier
 {
-    // Firebird network errors: isc_network_error (335544721), isc_net_read_err (335544726),
-    // isc_net_write_err (335544727), isc_lost_db_connection (335544741).
+    // "Error writing data to the connection" is confirmed on Windows (story 1.1, as COMException 0x8000FFFF).
+    // The others are standard Firebird texts not seen yet: isc_net_read_err (335544726),
+    // isc_network_error (335544721), isc_lost_db_connection (335544741).
     private static readonly string[] LostConnectionTexts =
     {
         "Error writing data to the connection",

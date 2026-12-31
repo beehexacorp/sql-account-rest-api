@@ -9,7 +9,8 @@ namespace SqlAccountRestAPI.Core;
 /// <item><description>RECOVERY_BACKOFF: waiting after a failed reconnect. Nothing was sent; try later.</description></item>
 /// <item><description>LOGIN_REQUIRED: automatic login is stopped (no or refused credentials, or the company of a lost session is unknown). Nothing was sent; a person must call /api/app/login.</description></item>
 /// <item><description>COMPANY_CHANGED: after reconnecting SQL Account opened a different company. Nothing was sent; blocked until /api/app/login, also across an API restart (a hash of the company identity is stored beside the credentials).</description></item>
-/// <item><description>SQLACC_NOT_RESPONDING: SQL Account does not answer (hung, or a dialog is open). Nothing was sent; the API never closes SQL Account.</description></item>
+/// <item><description>SQLACC_NOT_RESPONDING: SQL Account does not answer (hung, or a dialog is open). Nothing was sent. The API closes only a windowless SQLACC process that it started itself; it never closes one a person uses.</description></item>
+/// <item><description>SQLACC_IN_USE: the reconnect landed in an SQL Account the API did not start (for example one a person has open) whose session does not work. The API never logs in there. Nothing was sent; a person must close SQL Account, then send again.</description></item>
 /// <item><description>RECOVERY_IN_PROGRESS: the request waited the limit (30 s) for a reconnect or for other requests. Nothing was sent; try again.</description></item>
 /// </list>
 /// For writes, every code except WRITE_RESULT_UNKNOWN means nothing was saved. Only WRITE_NOT_SAVED says sending again will help now.
@@ -23,6 +24,7 @@ public static class SqlAccountErrorCodes
     public const string LoginRequired = "LOGIN_REQUIRED";
     public const string SqlAccountNotResponding = "SQLACC_NOT_RESPONDING";
     public const string CompanyChanged = "COMPANY_CHANGED";
+    public const string SqlAccountInUse = "SQLACC_IN_USE";
     public const string RecoveryInProgress = "RECOVERY_IN_PROGRESS";
 }
 

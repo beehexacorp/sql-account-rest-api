@@ -248,9 +248,17 @@ public class RobustnessTests : IDisposable
         _world.Hook = (_, op) => { if (op == "New") { inWrite.Set(); release.Wait(TimeSpan.FromSeconds(10)); } };
         var hung = Start(() => AddDetail());
         Assert.True(inWrite.Wait(2000));
-        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? FakeWorld.Lost() : null;
+        var faults = 0;
+        _world.Fault = (app, op, _) =>
+        {
+            if (app != 1 || op != "NewDataSet") return null;
+            Interlocked.Increment(ref faults);
+            return FakeWorld.Lost();
+        };
 
         var first = Start(Warm);
+        // Move the clock only once the read is past Acquire, or its own 30 s gate check fires instead.
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref faults) > 0, 5000));
         AdvanceUntil(first, TimeSpan.FromSeconds(31));
         Assert.Equal(SqlAccountErrorCodes.DbConnectionLost, Code(first.Result));
 
@@ -263,6 +271,7 @@ public class RobustnessTests : IDisposable
     [Fact]
     public void HungReleaseDuringReset_IsBounded_AndBlocksNoLaterRecovery()
     {
+        _host.Spawn = SpawnMode.Window;                   // not a process the API may end: the release stays hung
         Warm();
         _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? FakeWorld.Lost() : null;
         _host.HangRelease = true;
@@ -276,9 +285,11 @@ public class RobustnessTests : IDisposable
 
         _host.HangRelease = false;
         _host.Gate.Set();
-        Eventually(() => _host.Released.Contains(2));     // the late app of the abandoned attempt is released
-        Warm();
-        Assert.Equal(3, _world.LastAppId);
+        Eventually(() => _host.Released.Contains(1));     // the old app is dropped before any new one is created
+        Assert.Equal(1, _host.Creates);
+        Eventually(() => Record.Exception(Warm) == null);
+        Assert.Equal(2, _world.LastAppId);
+        Assert.Empty(_host.Ended);
     }
 
     [Fact]

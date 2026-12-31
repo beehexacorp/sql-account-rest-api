@@ -1,9 +1,16 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SqlAccountRestAPI.Helpers;
 
 namespace SqlAccountRestAPI.Core;
 
 public enum SqlAccountProbeResult { Ok, LoggedOut, Failed, NotResponding }
+
+/// <summary>
+/// An SQLACC process: PID with start time (a PID alone may be reused), Windows session, visible main window.
+/// StartTimeUtc is null when it cannot be read (another Windows user, elevated): such a process is never ours.
+/// </summary>
+public record SqlAccountProcessInfo(int Pid, DateTime? StartTimeUtc, int SessionId, bool HasWindow);
 
 /// <summary>Everything the session manager does to the SQL Account COM server. Faked in tests.</summary>
 public interface ISqlAccountComHost
@@ -27,6 +34,26 @@ public interface ISqlAccountComHost
     /// <summary>Stores the identity hash atomically (temp file, then move).</summary>
     void SaveIdentityHash(string hash);
     void ClearIdentityHash();
+    /// <summary>The SQLACC processes running now; a field that cannot be read is unknown. Throws when the list cannot be read.</summary>
+    IReadOnlyList<SqlAccountProcessInfo> GetSqlAccountProcesses();
+    /// <summary>The Windows session of the API process.</summary>
+    int CurrentSessionId { get; }
+    /// <summary>
+    /// Ends one process by PID (never by name) when its start time still matches, then waits briefly for it to exit.
+    /// The caller has re-checked it just before.
+    /// </summary>
+    void EndProcess(int pid, DateTime startTimeUtc);
+    /// <summary>PID and start time of this API process.</summary>
+    (int Pid, DateTime StartTimeUtc) ApiProcess { get; }
+    /// <summary>Whether the process with this PID and start time runs; null when it cannot be determined.</summary>
+    bool? IsProcessRunning(int pid, DateTime startTimeUtc);
+    /// <summary>
+    /// The stored owned-process record ("sqlaccPid:startTicks:apiPid:apiStartTicks"), or null when there is no file.
+    /// Throws when unreadable.
+    /// </summary>
+    string? LoadOwnedProcess();
+    void SaveOwnedProcess(string value);
+    void ClearOwnedProcess();
     /// <summary>Stored credentials, or an empty list.</summary>
     List<string> LoadCredentials();
     /// <summary>Closes every SQLACC process. Used only when Recovery:Enabled is false (old behaviour).</summary>
@@ -113,17 +140,87 @@ public class SqlAccountComHost : ISqlAccountComHost
 
     public string? LoadIdentityHash() => File.Exists(IdentityHashPath) ? File.ReadAllText(IdentityHashPath).Trim() : null;
 
-    public void SaveIdentityHash(string hash)
-    {
-        Directory.CreateDirectory(SqlAccountLoginHelper.CredentialsFolder);
-        var temp = IdentityHashPath + ".tmp";
-        File.WriteAllText(temp, hash);
-        File.Move(temp, IdentityHashPath, overwrite: true);
-    }
+    public void SaveIdentityHash(string hash) => WriteAtomic(IdentityHashPath, hash);
 
     public void ClearIdentityHash()
     {
         if (File.Exists(IdentityHashPath)) File.Delete(IdentityHashPath);
+    }
+
+    // Next to credentials.enc: PID and start time of the SQLACC process this API started.
+    private static string OwnedProcessPath => Path.Combine(SqlAccountLoginHelper.CredentialsFolder, "owned-sqlacc-process");
+
+    public string? LoadOwnedProcess() => File.Exists(OwnedProcessPath) ? File.ReadAllText(OwnedProcessPath).Trim() : null;
+
+    public void SaveOwnedProcess(string value) => WriteAtomic(OwnedProcessPath, value);
+
+    public void ClearOwnedProcess()
+    {
+        if (File.Exists(OwnedProcessPath)) File.Delete(OwnedProcessPath);
+    }
+
+    private static void WriteAtomic(string path, string text)
+    {
+        Directory.CreateDirectory(SqlAccountLoginHelper.CredentialsFolder);
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, text);
+        File.Move(temp, path, overwrite: true);
+    }
+
+    public IReadOnlyList<SqlAccountProcessInfo> GetSqlAccountProcesses()
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException();
+        var result = new List<SqlAccountProcessInfo>();
+        foreach (var process in Process.GetProcessesByName("SQLACC"))
+        {
+            using (process)
+            {
+                // Access denied (Win32Exception) makes a field unknown; InvalidOperationException means it exited: skip it.
+                try
+                {
+                    DateTime? start = null;
+                    try { start = process.StartTime.ToUniversalTime(); } catch (InvalidOperationException) { throw; } catch { }
+                    var session = -1;
+                    try { session = process.SessionId; } catch (InvalidOperationException) { throw; } catch { }
+                    var window = true;
+                    try { window = process.MainWindowHandle != IntPtr.Zero; } catch (InvalidOperationException) { throw; } catch { }
+                    result.Add(new SqlAccountProcessInfo(process.Id, start, session, window));
+                }
+                catch (InvalidOperationException) { }
+            }
+        }
+        return result;
+    }
+
+    public int CurrentSessionId
+    {
+        get { using var current = Process.GetCurrentProcess(); return current.SessionId; }
+    }
+
+    public void EndProcess(int pid, DateTime startTimeUtc)
+    {
+        using var process = Process.GetProcessById(pid);
+        if (process.StartTime.ToUniversalTime() != startTimeUtc)
+            throw new InvalidOperationException("The process is not the recorded one.");
+        process.Kill();
+        process.WaitForExit(2000);    // so a new COM object does not attach to a dying server
+    }
+
+    public (int Pid, DateTime StartTimeUtc) ApiProcess
+    {
+        get { using var current = Process.GetCurrentProcess(); return (current.Id, current.StartTime.ToUniversalTime()); }
+    }
+
+    public bool? IsProcessRunning(int pid, DateTime startTimeUtc)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.StartTime.ToUniversalTime() == startTimeUtc;
+        }
+        catch (ArgumentException) { return false; }    // no process with this PID
+        catch { return null; }
     }
 
     public void CloseSqlAccount() => SystemHelper.EndProcess("SQLACC");

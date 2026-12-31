@@ -38,6 +38,14 @@ public class SqlAccountFactory : IDisposable
     public static readonly TimeSpan ProbeLimit = TimeSpan.FromSeconds(5);
     /// <summary>Limit for reading the database identity while holding the gate.</summary>
     public static readonly TimeSpan IdentityReadLimit = TimeSpan.FromSeconds(15);
+    /// <summary>Longest wait for releasing an old app and for its owned SQLACC process to exit, before ending it.</summary>
+    public static readonly TimeSpan LeftoverLimit = TimeSpan.FromSeconds(10);
+    /// <summary>After ending a process, how long a hanging release gets to return.</summary>
+    public static readonly TimeSpan KillGrace = TimeSpan.FromSeconds(2);
+    /// <summary>After the release has completed, how long an owned process gets to exit before it is ended.</summary>
+    public static readonly TimeSpan ExitGrace = TimeSpan.FromSeconds(2);
+    // Process start times and the clock come from different timers.
+    private static readonly TimeSpan StartTolerance = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan WaitSlice = TimeSpan.FromMilliseconds(50);
 
     private const string NothingSent = " Nothing was sent to SQL Account.";
@@ -45,12 +53,16 @@ public class SqlAccountFactory : IDisposable
         "The login information in the credentials file is invalid or outdated. Please log in again to refresh your credentials.";
     private const string CompanyChangedMessage =
         "After reconnecting, SQL Account opened a different company. Nothing was read or written. Log in through /api/app/login to continue.";
+    private const string CompanyChangedInUseMessage =
+        "After reconnecting, SQL Account opened a different company in an SQL Account the API did not start. Nothing was read or written. Close SQL Account first, then log in through /api/app/login to continue.";
     private const string CompanyUnknownMessage =
         "The API cannot confirm which company SQL Account used. Log in through /api/app/login to continue." + NothingSent;
     private const string IdentityReadHangingMessage =
         "The SQL Account database read does not answer. Try again later, or log in through /api/app/login." + NothingSent;
     private const string NotRespondingMessage =
-        "SQL Account is not responding. The API does not close SQL Account; close any SQL Account dialog or restart SQL Account, then try again." + NothingSent;
+        "SQL Account is not responding. The API does not close an SQL Account that a person uses; close any SQL Account dialog or restart SQL Account, then try again." + NothingSent;
+    private const string InUseMessage =
+        "SQL Account is open in a program the API did not start, and its session does not work. The API does not log in there. Close SQL Account, then send the request again." + NothingSent;
 
     private readonly bool _enabled;
     private readonly ILogger _logger;
@@ -76,12 +88,19 @@ public class SqlAccountFactory : IDisposable
     private bool _storeLoaded;
     private int _identityTriedGeneration = -1;
     private bool _companyChanged;
+    private string _companyChangedMessage = CompanyChangedMessage;
     // A COM attempt (reset or login) that passed its time limit and still runs; no new attempt starts meanwhile.
     private Task? _abandoned;
     // An IsLogin call or identity read that passed its time limit; the app counts as not responding meanwhile.
     private Task? _pendingProbe;
     private object? _pendingProbeApp;
     private bool _pendingIsIdentityRead;
+    // The SQLACC process that the current app runs in, when this API started it (recovery on only); persisted.
+    // It is recorded as soon as a create attempt starts it and kept until it has exited, so a failed attempt's
+    // leftover is closed by the next Reset or ExplicitLogin. _attempt stops a late attempt overwriting a newer record.
+    private SqlAccountProcessInfo? _appProcess;
+    private bool _ownedLoaded;
+    private int _attempt;
 
     public SqlAccountFactory(
         SqlAccountRecoveryOptions? options = null,
@@ -210,6 +229,7 @@ public class SqlAccountFactory : IDisposable
                 throw new SqlAccountRecoveryException(SqlAccountErrorCodes.RecoveryInProgress,
                     "Other SQL Account requests did not finish within 30 seconds. Nothing was changed; try again.");
 
+            EnsureOwnedLoaded();
             var old = (object?)_app;
             bool lost;
             lock (_sync) lost = _lost || (old != null && IsIdentityReadPending(old));
@@ -232,15 +252,17 @@ public class SqlAccountFactory : IDisposable
                 }
             }
 
-            var (app, identity) = RunComBounded(() =>
-            {
-                if (logoutFirst)
-                {
-                    try { ((dynamic)old!).Logout(); } catch { }
-                }
-                if (old != null) { try { _host.Release(old); } catch { } }
-                return CreateAndLogin(username, password, allowUnreadableIdentity: true);
-            });
+            if (logoutFirst)
+                RunComBounded(() => { try { ((dynamic)old!).Logout(); } catch { } return true; });
+            CloseLeftover(old, "EXPLICIT_LOGIN");
+
+            var before = TrySnapshot();
+            var callStart = _clock.UtcNow;
+            int attempt;
+            lock (_sync) attempt = ++_attempt;
+            var (app, identity, _) = RunComBounded(
+                () => CreateAndLogin(username, password, allowUnreadableIdentity: true, automatic: false, before, callStart, attempt),
+                r => _host.Release(r.app), before, callStart);
 
             lock (_sync)
             {
@@ -286,7 +308,7 @@ public class SqlAccountFactory : IDisposable
             {
                 WaitWhileResetting(deadline);
                 if (_companyChanged)
-                    throw new SqlAccountRecoveryException(SqlAccountErrorCodes.CompanyChanged, CompanyChangedMessage);
+                    throw new SqlAccountRecoveryException(SqlAccountErrorCodes.CompanyChanged, _companyChangedMessage);
                 if (_loginRequired)
                     throw new SqlAccountRecoveryException(SqlAccountErrorCodes.LoginRequired,
                         "Automatic login to SQL Account is stopped. Log in through /api/app/login." + NothingSent);
@@ -362,6 +384,7 @@ public class SqlAccountFactory : IDisposable
         }
         var stopwatch = Stopwatch.StartNew();
         var result = "failed";
+        var level = 1;
         try
         {
             if (!WaitForOperations())
@@ -373,13 +396,23 @@ public class SqlAccountFactory : IDisposable
                     "Reconnecting to SQL Account was given up: other requests did not finish within 30 seconds." + NothingSent);
             }
 
-            // The old app is released inside the bounded COM step below, or in the background when no step follows.
+            // Drop the old app: release it off-thread and close its SQLACC process if this API started it (level 2).
+            EnsureOwnedLoaded();
             var old = (object?)_app;
             _app = null;
+            try
+            {
+                if (CloseLeftover(old, "RESET")) level = 2;
+            }
+            catch (SqlAccountRecoveryException)
+            {
+                result = "release_hanging";
+                lock (_sync) EnterBackoff();
+                throw;
+            }
 
             if (lostSession && baseline == null)
             {
-                ReleaseInBackground(old);
                 // Without the identity of the lost session a reset could silently move writes to another company.
                 result = "identity_unknown";
                 lock (_sync) _loginRequired = true;
@@ -397,7 +430,6 @@ public class SqlAccountFactory : IDisposable
                 if (stored != null && !IsValidHash(stored))
                 {
                     // A store that exists but cannot be trusted is not the same as no store.
-                    ReleaseInBackground(old);
                     result = "identity_store_unreadable";
                     lock (_sync) _loginRequired = true;
                     throw new SqlAccountRecoveryException(SqlAccountErrorCodes.LoginRequired, CompanyUnknownMessage);
@@ -410,27 +442,31 @@ public class SqlAccountFactory : IDisposable
                 }
             }
 
-            // Level 2 extension point: once story 1.1 shows level 1 is not enough, close the SQLACC process
-            // that this API started (never one a person uses, story 2.5) and run level 1 again.
-
             var credentials = _host.LoadCredentials();
             if (credentials.Count < 2)
             {
-                ReleaseInBackground(old);
                 result = "login_required";
                 lock (_sync) _loginRequired = true;
                 throw new SqlAccountRecoveryException(SqlAccountErrorCodes.LoginRequired, MissingCredentialsMessage + NothingSent);
             }
 
-            (object app, string? identity) created;
+            (object app, string? identity, SqlAccountProcessInfo? started) created;
+            var before = TrySnapshot();
+            var callStart = _clock.UtcNow;
+            int attempt;
+            lock (_sync) attempt = ++_attempt;
             try
             {
                 // With a baseline the identity must be read and match; without one (first start) an unreadable identity is accepted.
-                created = RunComBounded(() =>
-                {
-                    if (old != null) { try { _host.Release(old); } catch { } }
-                    return CreateAndLogin(credentials[0], credentials[1], allowUnreadableIdentity: baseline == null);
-                });
+                created = RunComBounded(
+                    () => CreateAndLogin(credentials[0], credentials[1], allowUnreadableIdentity: baseline == null, automatic: true, before, callStart, attempt),
+                    r => _host.Release(r.app), before, callStart);
+            }
+            catch (InUseException e)
+            {
+                result = "in_use";
+                lock (_sync) EnterBackoff();
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.SqlAccountInUse, InUseMessage, e.InnerException);
             }
             catch (SqlAccountRecoveryException)
             {
@@ -449,10 +485,12 @@ public class SqlAccountFactory : IDisposable
 
             if (baseline != null && created.identity != baseline)
             {
-                ReleaseInBackground(created.app);
+                if (created.started == null) ReleaseInBackground(created.app);
+                else { try { if (CloseLeftover(created.app, "COMPANY_CHANGED")) level = 2; } catch { } }
                 result = "company_changed";
-                lock (_sync) _companyChanged = true;
-                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.CompanyChanged, CompanyChangedMessage);
+                var message = created.started == null ? CompanyChangedInUseMessage : CompanyChangedMessage;
+                lock (_sync) { _companyChanged = true; _companyChangedMessage = message; }
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.CompanyChanged, message);
             }
 
             lock (_sync)
@@ -488,29 +526,51 @@ public class SqlAccountFactory : IDisposable
             }
             _logger.LogWarning(
                 "SQL Account session reset: reason={Reason} level={Level} result={Result} durationMs={DurationMs}",
-                reason, 1, result, stopwatch.ElapsedMilliseconds);
+                reason, level, result, stopwatch.ElapsedMilliseconds);
         }
+    }
+
+    /// <summary>Signals that an automatic reset landed in an SQLACC the API did not start and cannot use.</summary>
+    private sealed class InUseException : Exception
+    {
+        public InUseException(Exception? inner = null) : base("SQL Account in use", inner) { }
     }
 
     /// <summary>
     /// Creates an app, logs in and reads the database identity. With allowUnreadableIdentity, an identity read that
     /// fails for another reason than a lost session is replaced by a small check read and the identity is null.
+    /// The SQLACC process lists before and after CreateApp decide whether this API started the process; if so it is
+    /// recorded at once, so it is closed later even when this attempt fails.
+    /// automatic (reset only): in a process this API did not start, never call Login; use the session only when it
+    /// is logged in and the identity can be read, otherwise InUseException.
     /// Releases the app itself when a step fails.
     /// </summary>
-    private (object app, string? identity) CreateAndLogin(string username, string password, bool allowUnreadableIdentity)
+    private (object app, string? identity, SqlAccountProcessInfo? started) CreateAndLogin(string username, string password,
+        bool allowUnreadableIdentity, bool automatic, IReadOnlyList<SqlAccountProcessInfo>? before, DateTime callStart, int attempt)
     {
         object app = _host.CreateApp();
         try
         {
+            var owned = FindStarted(before, before == null ? null : SnapshotWithRetry(), callStart);
+            if (owned != null)
+                lock (_sync)
+                    if (attempt == _attempt) { _appProcess = owned; SaveOwnedRecord(owned); }
+            if (automatic && owned == null)
+            {
+                // A person's SQL Account may be open here: a Login could crash it (story 1.1).
+                if (!_host.IsLogin(app)) throw new InUseException();
+                try { return (app, HashIdentity(_host.ReadDatabaseIdentity(app)), null); }
+                catch (Exception e) { throw new InUseException(e); }
+            }
             _host.Login(app, username, password);
             try
             {
-                return (app, HashIdentity(_host.ReadDatabaseIdentity(app)));
+                return (app, HashIdentity(_host.ReadDatabaseIdentity(app)), owned);
             }
             catch (Exception e) when (allowUnreadableIdentity && !SqlAccountSessionClassifier.IsSessionLost(e))
             {
                 _host.VerifyConnection(app);
-                return (app, null);
+                return (app, null, owned);
             }
         }
         catch
@@ -525,7 +585,8 @@ public class SqlAccountFactory : IDisposable
     /// A hung call cannot be cancelled: the attempt is abandoned, no new attempt starts while it runs, and a late
     /// result is released, never installed.
     /// </summary>
-    private (object app, string? identity) RunComBounded(Func<(object app, string? identity)> work)
+    private T RunComBounded<T>(Func<T> work, Action<T>? releaseLate = null,
+        IReadOnlyList<SqlAccountProcessInfo>? before = null, DateTime callStart = default)
     {
         var task = Task.Run(work);
         if (!WaitBounded(task, ComCallLimit))
@@ -533,10 +594,18 @@ public class SqlAccountFactory : IDisposable
             lock (_sync) _abandoned = task;
             task.ContinueWith(t =>
             {
-                if (t.Status == TaskStatus.RanToCompletion) { try { _host.Release(t.Result.app); } catch { } }
+                if (t.Status == TaskStatus.RanToCompletion) { try { releaseLate?.Invoke(t.Result); } catch { } }
                 else _ = t.Exception;
                 lock (_sync) if (_abandoned == t) _abandoned = null;
             }, TaskScheduler.Default);
+            // A process this attempt started (owned by the same checks) and showing no window would block recovery
+            // for ever: end it. With a window (e.g. a "cannot connect" dialog) a person must see it, so leave it.
+            var started = FindStarted(before, TrySnapshot(), callStart);
+            if (started != null)
+            {
+                if (TryEndOwned(started, "ABANDONED_ATTEMPT")) ForgetIfRecorded(started);
+                else lock (_sync) { _appProcess = started; SaveOwnedRecord(started); }    // a restarted API still knows it
+            }
             throw new SqlAccountRecoveryException(SqlAccountErrorCodes.SqlAccountNotResponding,
                 "SQL Account did not answer while logging in; the attempt was abandoned. Close any SQL Account dialog, then try again." + NothingSent);
         }
@@ -674,6 +743,175 @@ public class SqlAccountFactory : IDisposable
         }
         if (task.IsFaulted) _ = task.Exception;
         return true;
+    }
+
+    private IReadOnlyList<SqlAccountProcessInfo>? TrySnapshot()
+    {
+        try { return _host.GetSqlAccountProcesses(); }
+        catch { return null; }
+    }
+
+    // An unknown start time matches by PID only, so it never looks new (before/after) nor gone.
+    private static bool SameProcess(SqlAccountProcessInfo a, SqlAccountProcessInfo b) =>
+        a.Pid == b.Pid && (a.StartTimeUtc == null || b.StartTimeUtc == null || a.StartTimeUtc == b.StartTimeUtc);
+
+    /// <summary>
+    /// The process this API's CreateApp started: exactly one new SQLACC, with a known start time not before the call.
+    /// Login is allowed there. Ending it also needs the same session and no window (TryEndOwned).
+    /// Anything else, or lists that cannot be read: null.
+    /// </summary>
+    private static SqlAccountProcessInfo? FindStarted(IReadOnlyList<SqlAccountProcessInfo>? before,
+        IReadOnlyList<SqlAccountProcessInfo>? after, DateTime callStart)
+    {
+        if (before == null || after == null) return null;
+        var fresh = after.Where(a => !before.Any(b => SameProcess(a, b))).ToList();
+        return fresh.Count == 1 && fresh[0].StartTimeUtc is { } start && start >= callStart - StartTolerance ? fresh[0] : null;
+    }
+
+    private void ForgetIfRecorded(SqlAccountProcessInfo process)
+    {
+        lock (_sync)
+        {
+            if (_appProcess == null || _appProcess.Pid != process.Pid || _appProcess.StartTimeUtc != process.StartTimeUtc) return;
+            _appProcess = null;
+            SaveOwnedRecord(null);
+        }
+    }
+
+    /// <summary>
+    /// Drops an old app: releases it off-thread and waits at most LeftoverLimit for the release and, when owned, for
+    /// its process to exit. A still-running owned process is ended after a re-check. Returns true when a process was
+    /// ended. A release that still hangs becomes the abandoned attempt and stops the caller (SQLACC_NOT_RESPONDING).
+    /// Call with _resetting set and the gate drained.
+    /// </summary>
+    private bool CloseLeftover(object? oldApp, string reason)
+    {
+        var owned = _appProcess;
+        var release = oldApp == null ? Task.CompletedTask : Task.Run(() => { try { _host.Release(oldApp); } catch { } });
+        bool Exited() => owned == null || TrySnapshot() is { } now && !now.Any(p => SameProcess(p, owned));
+        // After the release, wait only for a process we could end; one that is gone or may not be ended needs no wait.
+        // An unreadable list keeps the bounded wait.
+        // At most LeftoverLimit for the release; once it has completed, at most ExitGrace for the process to exit.
+        WaitUntil(_clock.UtcNow + LeftoverLimit, () => release.IsCompleted, release);
+        if (release.IsCompleted && owned != null)
+            WaitUntil(_clock.UtcNow + ExitGrace, () => CheckEndable(owned) is { } why && why != "unreadable", release);
+
+        var ended = false;
+        if (owned != null && CheckEndable(owned) == null)
+            ended = TryEndOwned(owned, reason);
+        if (!release.IsCompleted)
+            WaitUntil(_clock.UtcNow + KillGrace, () => release.IsCompleted, release);
+        if (owned != null && Exited())
+            ForgetIfRecorded(owned);
+
+        if (!release.IsCompleted)
+        {
+            lock (_sync) _abandoned = release;
+            release.ContinueWith(t => { lock (_sync) if (_abandoned == t) _abandoned = null; }, TaskScheduler.Default);
+            throw new SqlAccountRecoveryException(SqlAccountErrorCodes.SqlAccountNotResponding,
+                "Releasing the old SQL Account session does not finish, and the API may not close that SQL Account. Close SQL Account, then try again." + NothingSent);
+        }
+        return ended;
+    }
+
+    private void WaitUntil(DateTime deadline, Func<bool> done, Task release)
+    {
+        while (!done() && _clock.UtcNow < deadline)
+        {
+            if (release.IsCompleted) Thread.Sleep(WaitSlice);
+            else release.Wait(WaitSlice);
+        }
+    }
+
+    /// <summary>
+    /// Ends an owned process only after a re-check right before: same PID and start time, same session as the API,
+    /// no visible window. Never by name. One log line: reason code and result.
+    /// </summary>
+    private bool TryEndOwned(SqlAccountProcessInfo owned, string reason)
+    {
+        var result = CheckEndable(owned);
+        if (result == null)
+        {
+            try { _host.EndProcess(owned.Pid, owned.StartTimeUtc!.Value); result = "ended"; }
+            catch { result = "end_failed"; }
+        }
+        _logger.LogWarning("SQL Account process end: reason={Reason} result={Result}", reason, result);
+        return result == "ended";
+    }
+
+    /// <summary>
+    /// Null when the process may be ended now: running with the exact PID and start time, in the API's session, no
+    /// window. Otherwise why not: unreadable (list or session), not_found (gone), other_session, has_window.
+    /// </summary>
+    private string? CheckEndable(SqlAccountProcessInfo owned)
+    {
+        if (owned.StartTimeUtc == null) return "not_found";
+        var now = TrySnapshot();
+        if (now == null) return "unreadable";
+        var current = now.FirstOrDefault(p => p.Pid == owned.Pid && p.StartTimeUtc == owned.StartTimeUtc);
+        if (current == null) return "not_found";
+        int session;
+        try { session = _host.CurrentSessionId; } catch { return "unreadable"; }
+        if (current.SessionId != session) return "other_session";
+        // In session 0 (API as a service) nobody can see a window, so it does not protect the process.
+        return current.HasWindow && session != 0 ? "has_window" : null;
+    }
+
+    // Retries the list after CreateApp for about a second (real time), so one failed read does not lose ownership.
+    private IReadOnlyList<SqlAccountProcessInfo>? SnapshotWithRetry()
+    {
+        for (var i = 0; ; i++)
+        {
+            var now = TrySnapshot();
+            if (now != null || i >= 20) return now;
+            Thread.Sleep(WaitSlice);
+        }
+    }
+
+    /// <summary>Loads the owned-process record once (recovery on only); unreadable or corrupt means not owned.</summary>
+    private void EnsureOwnedLoaded()
+    {
+        if (_ownedLoaded) return;
+        _ownedLoaded = true;
+        if (_app != null) return;
+        try
+        {
+            // "sqlaccPid:startTicks:apiPid:apiStartTicks". Adopted only when the API that wrote it is no longer running
+            // (another API instance may still use that SQLACC); unknown counts as running. Old or malformed: not owned.
+            var parts = _host.LoadOwnedProcess()?.Split(':');
+            if (parts is { Length: 4 } && int.TryParse(parts[0], out var pid) && TryTicks(parts[1], out var start)
+                && int.TryParse(parts[2], out var apiPid) && TryTicks(parts[3], out var apiStart))
+            {
+                var self = _host.ApiProcess;
+                var mine = self.Pid == apiPid && self.StartTimeUtc == apiStart;
+                if (mine || _host.IsProcessRunning(apiPid, apiStart) == false)
+                    _appProcess = new SqlAccountProcessInfo(pid, start, _host.CurrentSessionId, false);
+            }
+        }
+        catch { }
+    }
+
+    private static bool TryTicks(string text, out DateTime value)
+    {
+        value = default;
+        if (!long.TryParse(text, out var ticks) || ticks <= 0 || ticks > DateTime.MaxValue.Ticks) return false;
+        value = new DateTime(ticks, DateTimeKind.Utc);
+        return true;
+    }
+
+    /// <summary>Saves or clears the owned-process record; failures only warn.</summary>
+    private void SaveOwnedRecord(SqlAccountProcessInfo? owned)
+    {
+        try
+        {
+            if (owned == null) _host.ClearOwnedProcess();
+            else
+            {
+                var api = _host.ApiProcess;
+                _host.SaveOwnedProcess($"{owned.Pid}:{owned.StartTimeUtc!.Value.Ticks}:{api.Pid}:{api.StartTimeUtc.Ticks}");
+            }
+        }
+        catch (Exception e) { _logger.LogWarning("Could not store the owned SQL Account process record: {Error}", e.GetType().Name); }
     }
 
     /// <summary>Call inside lock(_sync).</summary>

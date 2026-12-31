@@ -164,7 +164,23 @@ public class FakeIdentityStore
     public Exception? LoadFault;
     public Exception? SaveFault;
     public int Calls;
+    /// <summary>Owned-process record file content; null means no file.</summary>
+    public string? Owned;
+    public Exception? OwnedLoadFault;
 }
+
+public class FakeProcess
+{
+    public int Pid;
+    public DateTime? Start;   // null: unreadable (another Windows user, elevated)
+    public int Session = FakeHost.ApiSession;
+    public bool Window;
+    public volatile bool Alive = true;
+    public SqlAccountProcessInfo Info => new(Pid, Start, Session, Window);
+}
+
+/// <summary>What CreateApp does with SQLACC processes.</summary>
+public enum SpawnMode { NewOwn, Attach, OtherSession, Window, Several, None }
 
 public class FakeHost : ISqlAccountComHost
 {
@@ -213,6 +229,7 @@ public class FakeHost : ISqlAccountComHost
         _world.Log.Enqueue($"create{id}");
         var app = new FakeApp(_world, id);
         lock (Apps) Apps.Add(app);
+        SpawnFor(id);
         if (HangCreate) Gate.Wait();
         return app;
     }
@@ -231,6 +248,7 @@ public class FakeHost : ISqlAccountComHost
     public SqlAccountProbeResult Probe(dynamic app) { Interlocked.Increment(ref Probes); return ProbeResult; }
     public void Login(dynamic app, string username, string password)
     {
+        Interlocked.Increment(ref Logins);
         if (HangLogin) Gate.Wait();
         var fault = LoginFault();
         if (fault != null) throw fault;
@@ -240,9 +258,80 @@ public class FakeHost : ISqlAccountComHost
     public void Release(object? app)
     {
         if (HangRelease) Gate.Wait();
-        if (app is FakeApp fake) Released.Add(fake.Id);
+        if (app is not FakeApp fake) return;
+        var process = ProcessOf(fake.Id);
+        if (ReleaseHangsUntilKilled && process != null)
+            SpinWait.SpinUntil(() => !process.Alive);
+        // The last app in a process the API started makes it exit; never one with a window (a person's).
+        else if (process != null && !process.Window && Spawn != SpawnMode.Attach && !KeepProcessOnRelease) process.Alive = false;
+        Released.Add(fake.Id);
     }
     public List<string> LoadCredentials() => Credentials;
+
+    public const int ApiSession = 1;
+    public List<FakeProcess> Processes { get; } = new();
+    public SpawnMode Spawn { get; set; } = SpawnMode.NewOwn;
+    /// <summary>Release blocks until the app's process is ended (the hang seen on Windows).</summary>
+    public bool ReleaseHangsUntilKilled { get; set; }
+    public bool ProcessesUnreadable { get; set; }
+    /// <summary>The process stays running after its app is released (a leftover).</summary>
+    public bool KeepProcessOnRelease { get; set; }
+    public ConcurrentQueue<int> Ended { get; } = new();
+    public int ProcessCalls;
+    public int Logins;
+    private readonly ConcurrentDictionary<int, FakeProcess> _appProcess = new();
+    private int _nextPid = 1000;
+    private static DateTime _start = new(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+    public FakeProcess AddProcess(bool window = false, int session = ApiSession)
+    {
+        var p = new FakeProcess { Pid = Interlocked.Increment(ref _nextPid), Start = _start = _start.AddSeconds(1), Session = session, Window = window };
+        lock (Processes) Processes.Add(p);
+        return p;
+    }
+    public FakeProcess? ProcessOf(int appId) => _appProcess.TryGetValue(appId, out var p) ? p : null;
+
+    private void SpawnFor(int appId)
+    {
+        FakeProcess? p = null;
+        switch (Spawn)
+        {
+            case SpawnMode.NewOwn: p = AddProcess(session: Session); break;
+            case SpawnMode.Window: p = AddProcess(window: true, session: Session); break;
+            case SpawnMode.OtherSession: p = AddProcess(session: 7); break;
+            case SpawnMode.Several: p = AddProcess(); AddProcess(); break;
+            case SpawnMode.Attach: lock (Processes) p = Processes.LastOrDefault(x => x.Alive); break;
+        }
+        if (p != null) _appProcess[appId] = p;
+    }
+
+    public IReadOnlyList<SqlAccountProcessInfo> GetSqlAccountProcesses()
+    {
+        Interlocked.Increment(ref ProcessCalls);
+        if (ProcessesUnreadable) throw new InvalidOperationException("access denied");
+        lock (Processes) return Processes.Where(p => p.Alive).Select(p => p.Info).ToList();
+    }
+    /// <summary>The API's Windows session; 0 = running as a service.</summary>
+    public int Session { get; set; } = ApiSession;
+    public int CurrentSessionId { get { Interlocked.Increment(ref ProcessCalls); return Session; } }
+    public void EndProcess(int pid, DateTime startTimeUtc)
+    {
+        Interlocked.Increment(ref ProcessCalls);
+        lock (Processes) foreach (var p in Processes.Where(p => p.Pid == pid && p.Start == startTimeUtc)) p.Alive = false;
+        Ended.Enqueue(pid);
+    }
+    public (int Pid, DateTime StartTimeUtc) ApiProcess { get; set; } = (500, new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+    /// <summary>Which earlier API processes still run; default none.</summary>
+    public Func<int, DateTime, bool?> ApiRunning { get; set; } = (_, _) => false;
+    public bool? IsProcessRunning(int pid, DateTime startTimeUtc) { Interlocked.Increment(ref ProcessCalls); return ApiRunning(pid, startTimeUtc); }
+    public string? LoadOwnedProcess()
+    {
+        Interlocked.Increment(ref ProcessCalls);
+        if (Store.OwnedLoadFault != null) throw Store.OwnedLoadFault;
+        return Store.Owned;
+    }
+    public void SaveOwnedProcess(string value) { Interlocked.Increment(ref ProcessCalls); Store.Owned = value; }
+    public void ClearOwnedProcess() { Interlocked.Increment(ref ProcessCalls); Store.Owned = null; }
     public void CloseSqlAccount() => Interlocked.Increment(ref Closes);
 }
 
