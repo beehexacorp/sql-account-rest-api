@@ -71,7 +71,8 @@ public sealed class Snapshot
     public Fact<double> MemoryAvailablePercent { get; set; } = Fact<double>.Unknown("not collected");
     public Fact<List<HostEvent>> Events { get; set; } = Fact<List<HostEvent>>.Unknown("not collected");
     public Fact<List<FirebirdLogEntry>> FirebirdLog { get; set; } = Fact<List<FirebirdLogEntry>>.Unknown("not collected");
-    public Fact<bool> ProbeQuerySucceeded { get; set; } = Fact<bool>.Unknown("--probe-query not used");
+    public const string ProbeNotUsed = "--probe-query not used";
+    public Fact<bool> ProbeQuerySucceeded { get; set; } = Fact<bool>.Unknown(ProbeNotUsed);
     /// <summary>True when the API port came from evidence (service arguments, CLI config, appsettings, IIS binding or a setting).</summary>
     public bool ApiPortFromEvidence { get; set; }
     /// <summary>

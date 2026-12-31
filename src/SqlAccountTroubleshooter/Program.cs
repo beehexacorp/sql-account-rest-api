@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Reflection;
 using SqlAccountTroubleshooter.Cli;
 using SqlAccountTroubleshooter.Collectors;
@@ -25,15 +24,15 @@ public static class Program
     private const string Usage = """
         SqlAccountTroubleshooter — read-only diagnosis for the SQL Account REST API
 
-          (no arguments)  check, then open the HTML report
-          check           check once and write the HTML report (path is printed)
+          (no arguments)  show the status in this window and check again every 60 s (Ctrl+C to stop)
+          check           check once and show the status in this window (--out <file> also writes HTML)
           export          check once and write a redacted zip to send to support
           watch           watch continuously in this window (Ctrl+C to stop)
           install         install the watch service (needs Administrator)
           uninstall       remove the watch service (needs Administrator) [--purge-data]
 
         Options: --log-dir <dir> --port <n> --firebird-host <host> --firebird-port <n>
-                 --hours <1-48> --out <file> --data-dir <dir> --settings <file> --no-open
+                 --hours <1-48> --out <file> --data-dir <dir> --settings <file>
                  --probe-query  (check only) POST a SELECT 1 through the API. WARNING: the API itself
                                 may start or close SQL Account (SQLACC) while handling it.
 
@@ -51,32 +50,32 @@ public static class Program
         {
             switch (command)
             {
-                case "check":
                 case "export":
                 {
-                    if (settings.ProbeQuery)
-                        Console.WriteLine("CẢNH BÁO / WARNING: --probe-query gửi một truy vấn SELECT qua API; chính API có thể mở hoặc đóng SQL Account (SQLACC). / sends one SELECT through the API; the API itself may start or close SQL Account (SQLACC).");
                     var result = await RunCheckAsync(settings, settingsError, CancellationToken.None);
                     Console.WriteLine(ReportBuilder.Verdict(result.Diagnosis));
                     if (result.Warnings.Contains(NoLogHint)) Console.WriteLine(NoLogHint);
-                    string path;
-                    if (command == "export")
+                    var path = settings.OutputPath ?? Path.Combine(Environment.CurrentDirectory, $"sql-account-troubleshooter-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
+                    ReportBuilder.WriteZip(result, path);
+                    Console.WriteLine($"Zip: {Path.GetFullPath(path)}");
+                    return CheckExitCode(result.Diagnosis);
+                }
+                case "check":
+                {
+                    ConsoleScreen.EnsureUtf8();
+                    if (settings.ProbeQuery)
+                        Console.WriteLine("CẢNH BÁO / WARNING: --probe-query gửi một truy vấn SELECT qua API; chính API có thể mở hoặc đóng SQL Account (SQLACC). / sends one SELECT through the API; the API itself may start or close SQL Account (SQLACC).");
+                    // Double-click: re-check every 60 s on an interactive console; redirected output checks once.
+                    if (doubleClicked && !Console.IsOutputRedirected)
                     {
-                        path = settings.OutputPath ?? Path.Combine(Environment.CurrentDirectory, $"sql-account-troubleshooter-{DateTime.Now:yyyyMMdd-HHmmss}.zip");
-                        ReportBuilder.WriteZip(result, path);
-                        Console.WriteLine($"Zip: {Path.GetFullPath(path)}");
+                        using var cts = new CancellationTokenSource();
+                        Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+                        return await CheckLoop.RunAsync(
+                            async ct => await CheckOnceAsync(settings, settingsError, Console.Out, redraw: true, ct),
+                            e => Console.WriteLine($"{DateTimeOffset.Now:HH:mm:ss} Lỗi kiểm tra, sẽ thử lại / Check failed, will retry: {e.GetType().Name}"),
+                            (t, ct) => Task.Delay(t, ct), cts.Token);
                     }
-                    else
-                    {
-                        path = settings.OutputPath ?? ReportPath(settings);
-                        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-                        File.WriteAllText(path, ReportBuilder.Html(result));
-                        Console.WriteLine($"Báo cáo / Report: {Path.GetFullPath(path)}");
-                        if (doubleClicked && !settings.NoOpen) Open(path);
-                    }
-                    var code = CheckExitCode(result.Diagnosis);
-                    if (doubleClicked) { Console.WriteLine("Nhấn Enter để đóng. / Press Enter to close."); Console.ReadLine(); }
-                    return code;
+                    return await CheckOnceAsync(settings, settingsError, Console.Out, redraw: false, CancellationToken.None);
                 }
                 case "watch":
                 {
@@ -249,29 +248,31 @@ public static class Program
         };
     }
 
-    private static string ReportPath(Settings settings)
+    /// <summary>
+    /// One check printed as the status screen. An HTML file is written only with --out. In loop mode the screen is
+    /// redrawn and shows the time of this check and of the next one.
+    /// </summary>
+    public static async Task<int> CheckOnceAsync(Settings settings, string? settingsError, TextWriter output, bool redraw, CancellationToken ct,
+        Func<Settings, string?, CancellationToken, Task<CheckResult>>? run = null, bool? color = null)
     {
-        var name = $"report-{DateTime.Now:yyyyMMdd-HHmmss}.html";
-        var reports = Path.Combine(settings.EffectiveDataDir, "reports");
-        try
+        var result = await (run ?? RunCheckAsync)(settings, settingsError, ct);
+        var useColor = color ?? (ReferenceEquals(output, Console.Out) && ConsoleScreen.UseColor());
+        string? header = null;
+        if (redraw)
         {
-            // Only `install`/`watch` create the data folder (with its restricted ACL); check never creates it.
-            if (!Directory.Exists(settings.EffectiveDataDir)) throw new IOException("data folder not created yet");
-            Directory.CreateDirectory(reports);
-            var probe = Path.Combine(reports, ".write-test");
-            File.WriteAllText(probe, "");
-            File.Delete(probe);
-            return Path.Combine(reports, name);
+            try { Console.Clear(); } catch (Exception) { /* no console: just print */ }
+            var now = DateTimeOffset.Now;
+            header = $"Kiểm tra lúc / Checked at {now:HH:mm:ss}; lần sau / next at {(now + CheckLoop.Interval):HH:mm:ss}. Ctrl+C để dừng / to stop.";
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        ConsoleScreen.Write(output, result, ReferenceEquals(output, Console.Out) ? ConsoleScreen.Width() : ConsoleScreen.FallbackWidth, useColor, header);
+        if (settings.OutputPath is { } outPath)
         {
-            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SqlAccountTroubleshooter", "reports", name);
+            var full = Path.GetFullPath(outPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllText(full, ReportBuilder.Html(result));
+            output.WriteLine($"Báo cáo / Report: {full}");
         }
-    }
-
-    private static void Open(string path)
-    {
-        try { Process.Start(new ProcessStartInfo(Path.GetFullPath(path)) { UseShellExecute = true }); }
-        catch (Exception) { /* the path is printed */ }
+        output.Flush();
+        return CheckExitCode(result.Diagnosis);
     }
 }

@@ -49,7 +49,8 @@ Một file `SqlAccountTroubleshooter.exe` riêng, không cần cài .NET, nằm 
 
 | Lệnh | Tác dụng |
 |---|---|
-| (bấm đúp) hoặc `check` | Kiểm tra một lần, mở báo cáo HTML |
+| (bấm đúp) | In bảng trạng thái từng tầng trong cửa sổ lệnh, tự kiểm tra lại mỗi 60 giây đến khi đóng cửa sổ hoặc Ctrl+C |
+| `check` | Kiểm tra một lần, in bảng trạng thái. Chỉ ghi file HTML khi có `--out <file>` |
 | `watch` | Theo dõi liên tục; đây là thứ service chạy |
 | `install` / `uninstall` | Cài hoặc gỡ service theo dõi (cần Administrator) |
 | `export` | Tạo file zip đã che dữ liệu để gửi đi |
@@ -109,6 +110,8 @@ Từ log API chỉ lấy các trường được phép: giờ, method, path đã
 
 Mặc định kỹ thuật, không cần trả lời: .NET 10 đóng gói kèm runtime, vì .NET 8 hết hỗ trợ từ 10/11/2026. API vẫn giữ .NET 8. Báo cáo bằng tiếng Việt và tiếng Anh.
 
+> Thay đổi 31/12/2026, theo yêu cầu của người dùng: trạng thái được in ngay trong Command Prompt, không tự tạo trang HTML (story 1.5). HTML vẫn có trong zip của `export`. Phần này thay cho Q5 ở lệnh `check`.
+
 ## 6. Kế hoạch
 
 ### Epic 1: Kiểm tra một lần
@@ -118,6 +121,7 @@ Mặc định kỹ thuật, không cần trả lời: .NET 10 đóng gói kèm r
 | 1.2 Đọc log API | Danh sách request và lỗi đã che | Mật khẩu, SQL, dữ liệu khách giả không xuất hiện ở đầu ra; đọc được khi API đang ghi |
 | 1.3 Thu thập trên Windows | Dữ liệu mọi tầng ở 4.1 | Một tầng lỗi hay thiếu quyền không làm hỏng tầng khác; mỗi bước có timeout |
 | 1.4 Báo cáo và `export` | HTML, zip | Người không chuyên đọc câu đầu là hiểu; zip không có dữ liệu bị cấm |
+| 1.5 Trạng thái trong cửa sổ lệnh | Bảng trạng thái từng tầng | Mỗi tầng có nhãn OK, WARN, FAIL hoặc ??; không kiểm tra được thì là ??, không bao giờ là OK; không tạo file; đọc được khi không có màu |
 
 ### Epic 2: Theo dõi liên tục
 | Story | Kết quả | Tiêu chí nghiệm thu |
@@ -131,7 +135,7 @@ Mặc định kỹ thuật, không cần trả lời: .NET 10 đóng gói kèm r
 | 3.1 Kiểm thử trên Windows trong CI | Workflow cho PR | Dùng service Firebird thật trên runner: dừng, chạy lại, và một tiến trình giả giữ kết nối cũ |
 | 3.2 Phát hành và tài liệu | File `.exe` trong release, tài liệu ở `docs/` | Tên file không có đuôi `win-x64.zip`; người dùng chạy `/document-feature` |
 
-Thứ tự: 1.1, 1.2, 1.3, 1.4, 3.1, 2.1, 2.2, 3.2.
+Thứ tự: 1.1, 1.2, 1.3, 1.4, 1.5, 3.1, 2.1, 2.2, 3.2.
 
 ## 7. Kiểm thử được gì, không được gì
 

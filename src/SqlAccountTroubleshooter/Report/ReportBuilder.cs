@@ -92,6 +92,9 @@ public static class ReportBuilder
         return $"{what.Vi.TrimEnd('.')} ({c.Vi}). / {what.En.TrimEnd('.')} ({c.En}).";
     }
 
+    /// <summary>What to do for a code, Vietnamese then English.</summary>
+    public static string WhatToDo(DiagnosisCode code) { var a = Codes[code].Action; return $"{a.Vi} / {a.En}"; }
+
     private static string E(string? s) => WebUtility.HtmlEncode(s ?? "");
     private static string T(DateTimeOffset? t) => t is null ? "—" : Rules.Fmt(t.Value);
 
@@ -144,31 +147,10 @@ public static class ReportBuilder
             sb.Append("</ul>");
         }
 
-        sb.Append("<h2>Các tầng / Layers</h2><table><tr><th>Tầng / Layer</th><th>Kết quả / Result</th></tr>");
-        var s = r.Snapshot;
-        Row(sb, "Tunnel", F(s.Tunnel, v => v.ToString()));
-        Row(sb, "API (kiểu cài / deployment)", F(s.ApiDeployment, v => v));
-        Row(sb, "API (tiến trình / process)", F(s.ApiProcessRunning, v => v ? "running" : "NOT running"));
-        Row(sb, "API (GET /swagger)", F(s.ApiResponds, v => v ? "answers" : "NO answer"));
-        Row(sb, "COM SQLAcc.BizApp", F(s.ComRegistered, v => v ? "registered (object not created)" : "NOT registered"));
-        Row(sb, "SQLACC", F(s.Sqlacc, v => v.Count == 0 ? "not running" : string.Join(", ", v.Select(p => $"PID {p.Pid} started {T(p.StartTime)}{(p.Responding == false ? " NOT responding" : "")}"))));
-        if (s.IsEmbedded)
-        {
-            const string na = "không áp dụng / not applicable: database chạy bên trong SQL Account / the database runs inside SQL Account (embedded Firebird)";
-            Row(sb, "Firebird", na);
-        }
-        else
-        {
-            Row(sb, "Firebird location", F(s.FirebirdEmbedded, v => v ? "embedded" : "server (client/server)"));
-            Row(sb, "SQLACC → Firebird TCP", F(s.SqlaccTcp, v => v.Count == 0 ? "no TCP connection" : string.Join(", ", v.Select(c => $"PID {c.OwnerPid} → port {c.RemotePort} {c.State}"))));
-            Row(sb, "Firebird service", F(s.FirebirdServices, v => v.Count == 0 ? "no Firebird service on this machine" : string.Join(", ", v.Select(f => $"{f.Label}: {f.State}{(f.StartTime is null ? "" : " since " + T(f.StartTime))}"))));
-            Row(sb, $"Firebird answers (port {s.FirebirdPort})", F(s.FirebirdAnswers, v => v ? "answers (the server responds; this does not prove the database file opens)" : "NO answer"));
-            Row(sb, "Database on this machine", F(s.FirebirdIsLocal, v => v ? "yes" : "no (another machine)"));
-        }
-        Row(sb, "Probe query (--probe-query)", F(s.ProbeQuerySucceeded, v => v ? "succeeded" : "FAILED"));
-        Row(sb, "Windows boot", F(s.BootTime, v => T(v)));
-        Row(sb, "Disks", F(s.Disks, v => string.Join(", ", v.Select(x => $"{x.Drive} {x.FreeBytes / (1024 * 1024 * 1024.0):0.0} GB free"))));
-        Row(sb, "Memory available", F(s.MemoryAvailablePercent, v => $"{v:0.#}%"));
+        // The same rows the console prints, so the two cannot disagree.
+        sb.Append("<h2>Các tầng / Layers</h2><table><tr><th>Trạng thái / Status</th><th>Tầng / Layer</th><th>Kết quả / Result</th></tr>");
+        foreach (var row in StatusRows.Build(r))
+            sb.Append($"<tr><td><code>{E(StatusRows.Label(row.Status))}</code></td><td>{E(row.Name)}</td><td>{E(row.Text)}</td></tr>");
         sb.Append("</table>");
 
         sb.Append("<h2>Dòng thời gian / Timeline</h2><table><tr><th>Giờ / Time</th><th>Sự kiện / Event</th></tr>");
@@ -218,8 +200,6 @@ public static class ReportBuilder
             $"API {e.Method ?? "?"} {e.Path ?? "(path not paired)"} → {e.Status} {e.Outcome}{(string.IsNullOrEmpty(e.Error) ? "" : ": " + e.Error)}";
     }
 
-    private static string F<T>(Fact<T> f, Func<T, string> show) =>
-        f.Known ? show(f.Value!) : $"không rõ / unknown: {f.UnknownReason}";
 
     private static void Row(StringBuilder sb, string k, string v) => sb.Append($"<tr><td>{E(k)}</td><td>{E(v)}</td></tr>");
 
