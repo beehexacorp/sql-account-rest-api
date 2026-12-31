@@ -90,16 +90,19 @@ public class SessionManagerTests : IDisposable
         using var inWrite = new ManualResetEventSlim();
         using var releaseWrite = new ManualResetEventSlim();
         _world.Hook = (app, op) => { if (app == 1 && op == "New") { inWrite.Set(); releaseWrite.Wait(TimeSpan.FromSeconds(10)); } };
-        _world.Fault = (app, op, sql) => app == 1 && op == "NewDataSet" ? FakeWorld.Lost() : null;
+        var faults = 0;
+        _world.Fault = (app, op, sql) =>
+        {
+            if (app != 1 || op != "NewDataSet") return null;
+            Interlocked.Increment(ref faults);
+            return FakeWorld.Lost();
+        };
 
         var write = Task.Run(() => helper.AddDetail("SL_SO", new Dictionary<string, object?>()));
         Assert.True(inWrite.Wait(TimeSpan.FromSeconds(5)));
         var read = Task.Run(() => _orm.Query("SELECT * FROM AR_CUSTOMER"));
-        for (var i = 0; i < 200 && !read.IsCompleted; i++)
-        {
-            _clock.Advance(TimeSpan.FromSeconds(31));
-            SpinWait.SpinUntil(() => read.IsCompleted, 20);
-        }
+        // One jump once the reset waits for the hung write; a second jump would expire the 5 s backoff.
+        _clock.AdvanceOncePastWait(read, TimeSpan.FromSeconds(31), () => Volatile.Read(ref faults) > 0);
 
         var error = Assert.Throws<AggregateException>(() => read.Wait()).InnerException!;
         Assert.Equal(SqlAccountErrorCodes.DbConnectionLost, Code(error));

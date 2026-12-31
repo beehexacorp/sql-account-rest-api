@@ -257,9 +257,8 @@ public class RobustnessTests : IDisposable
         };
 
         var first = Start(Warm);
-        // Move the clock only once the read is past Acquire, or its own 30 s gate check fires instead.
-        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref faults) > 0, 5000));
-        AdvanceUntil(first, TimeSpan.FromSeconds(31));
+        // Move the clock only once the read is past Acquire, or its own 30 s gate check fires instead, and only once.
+        _clock.AdvanceOncePastWait(first, TimeSpan.FromSeconds(31), () => Volatile.Read(ref faults) > 0);
         Assert.Equal(SqlAccountErrorCodes.DbConnectionLost, Code(first.Result));
 
         var queued = Enumerable.Range(0, 5).Select(_ => Start(Warm)).ToArray();
@@ -376,6 +375,14 @@ public class RobustnessTests : IDisposable
         var body = SqlAccountErrorResponse.CreateForHandler(new InvalidOperationException("wrap", recovery));
         Assert.Equal("own message", body.GetType().GetProperty("errorMessage")!.GetValue(body));
         Assert.Equal(SqlAccountErrorCodes.WriteNotSaved, body.GetType().GetProperty("errorCode")!.GetValue(body));
+    }
+
+    [Fact]
+    public void Tests_NeverUseTheRealCredentialsFolder()
+    {
+        var real = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SQLAccountRestAPI");
+        Assert.StartsWith(Path.GetTempPath(), SqlAccountLoginHelper.CredentialsFolder);
+        Assert.NotEqual(Path.GetFullPath(real), Path.GetFullPath(SqlAccountLoginHelper.CredentialsFolder));
     }
 
     [Fact]

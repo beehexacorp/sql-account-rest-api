@@ -340,7 +340,23 @@ public class FakeClock : IRecoveryClock
     private readonly object _sync = new();
     private DateTime _now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     public List<TimeSpan> Sleeps { get; } = new();
-    public DateTime UtcNow { get { lock (_sync) return _now; } }
+    private int _reads;
+    public DateTime UtcNow { get { lock (_sync) { _reads++; return _now; } } }
     public void Advance(TimeSpan by) { lock (_sync) _now += by; }
+
+    /// <summary>
+    /// Moves the clock once, by more than a wait's limit, after the task has reached its timed wait: reached() is
+    /// true and the clock has been read several more times (the wait has set its deadline and polls). Advancing in a
+    /// loop instead can run past the end of the wait and expire the backoff that follows it.
+    /// </summary>
+    public void AdvanceOncePastWait(Task task, TimeSpan by, Func<bool> reached)
+    {
+        Assert.True(SpinWait.SpinUntil(reached, 5000), "the task did not reach its wait");
+        int start;
+        lock (_sync) start = _reads;
+        Assert.True(SpinWait.SpinUntil(() => { lock (_sync) return _reads >= start + 10; }, 5000), "the wait does not poll the clock");
+        Advance(by);
+        Assert.True(SpinWait.SpinUntil(() => task.IsCompleted, 5000), "the task did not end after the clock moved");
+    }
     public void Sleep(TimeSpan duration) { lock (_sync) Sleeps.Add(duration); }
 }

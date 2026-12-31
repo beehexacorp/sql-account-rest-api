@@ -17,7 +17,8 @@ namespace SqlAccountRestAPI.Helpers;
 
 public class SqlAccountLoginHelper : SqlAccountORM
 {
-    static private readonly string _credentialsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),ApplicationConstants.APPLICATION_NAME,"credentials.enc");
+    // Settable only so the test assembly can point it at a temp folder; never changed in production.
+    static internal string _credentialsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),ApplicationConstants.APPLICATION_NAME,"credentials.enc");
     /// <summary>The folder of credentials.enc; the company identity hash is kept beside it.</summary>
     static public string CredentialsFolder => Path.GetDirectoryName(_credentialsPath)!;
 
