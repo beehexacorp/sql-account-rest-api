@@ -41,11 +41,7 @@ public class CustomerPaymentController : ControllerBase
         }
         catch (Exception ex)
         {
-            var errorResponse = new
-            {
-                error = ex.ToString(),
-                code = 400
-            };
+            var errorResponse = SqlAccountErrorResponse.Create(ex);
             return BadRequest(errorResponse);
         }
     }
@@ -71,11 +67,7 @@ public class CustomerPaymentController : ControllerBase
         }
         catch (Exception ex)
         {
-            var errorResponse = new
-            {
-                error = ex.ToString(),
-                code = 400
-            };
+            var errorResponse = SqlAccountErrorResponse.Create(ex);
             return BadRequest(errorResponse);
         }
     }
@@ -101,11 +93,7 @@ public class CustomerPaymentController : ControllerBase
         }
         catch (Exception ex)
         {
-            var errorResponse = new
-            {
-                error = ex.ToString(),
-                code = 400
-            };
+            var errorResponse = SqlAccountErrorResponse.Create(ex);
             return BadRequest(errorResponse);
         }
     }

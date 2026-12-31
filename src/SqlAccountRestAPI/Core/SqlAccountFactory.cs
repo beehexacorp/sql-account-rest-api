@@ -1,74 +1,775 @@
-using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.ComTypes;
-using System;
-using SqlAccountRestAPI.Helpers;
 using System.Diagnostics;
-using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace SqlAccountRestAPI.Core;
 
+public class SqlAccountRecoveryOptions
+{
+    /// <summary>Recovery:Enabled. False keeps the behaviour from before self-recovery, including closing SQLACC.</summary>
+    public bool Enabled { get; set; }
+}
+
+/// <summary>Marks the point where a write calls Save(): a lost session after it means the result is unknown.</summary>
+public class SqlAccountWriteProgress
+{
+    public bool SaveStarted { get; private set; }
+    public void BeforeSave() => SaveStarted = true;
+}
+
+/// <summary>
+/// Owns the shared SQL Account session. With Recovery:Enabled, operations run concurrently through a shared gate;
+/// a reset waits for them (at most 30 s), happens once per session generation, and is followed by a backoff when it fails.
+/// Every wait is bounded; COM calls that may hang (probe, create, login, identity) run with a time limit.
+/// </summary>
 public class SqlAccountFactory : IDisposable
 {
+    public static readonly TimeSpan[] BackoffSchedule =
+    {
+        TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60),
+    };
+    /// <summary>Longest a request waits before it starts, and longest a reset waits for running operations.</summary>
+    public static readonly TimeSpan ResetWaitLimit = TimeSpan.FromSeconds(30);
+    /// <summary>Limit for the COM steps of a reset or login (create, log in, read identity).</summary>
+    public static readonly TimeSpan ComCallLimit = TimeSpan.FromSeconds(60);
+    /// <summary>Limit for IsLogin, as before.</summary>
+    public static readonly TimeSpan ProbeLimit = TimeSpan.FromSeconds(5);
+    /// <summary>Limit for reading the database identity while holding the gate.</summary>
+    public static readonly TimeSpan IdentityReadLimit = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan WaitSlice = TimeSpan.FromMilliseconds(50);
+
+    private const string NothingSent = " Nothing was sent to SQL Account.";
+    private const string MissingCredentialsMessage =
+        "The login information in the credentials file is invalid or outdated. Please log in again to refresh your credentials.";
+    private const string CompanyChangedMessage =
+        "After reconnecting, SQL Account opened a different company. Nothing was read or written. Log in through /api/app/login to continue.";
+    private const string CompanyUnknownMessage =
+        "The API cannot confirm which company SQL Account used. Log in through /api/app/login to continue." + NothingSent;
+    private const string IdentityReadHangingMessage =
+        "The SQL Account database read does not answer. Try again later, or log in through /api/app/login." + NothingSent;
+    private const string NotRespondingMessage =
+        "SQL Account is not responding. The API does not close SQL Account; close any SQL Account dialog or restart SQL Account, then try again." + NothingSent;
+
+    private readonly bool _enabled;
+    private readonly ILogger _logger;
+    private readonly ISqlAccountComHost _host;
+    private readonly IRecoveryClock _clock;
+
+    private readonly object _sync = new();
+    private readonly AsyncLocal<int> _depth = new();
     private dynamic? _app = null;
+    private int _generation;
+    private int _active;
+    private bool _resetting;
+    private bool _lost;
+    private string _lostReason = "";
+    private int _failedResets;
+    private DateTime _backoffUntil = DateTime.MinValue;
+    // A new session counts as working only after it served one operation; until then a loss is a failed reset.
+    private int _unconfirmedGeneration = -1;
+    private bool _loginRequired;
+    // SHA-256 hex of the database identity (the identity itself is a path and is never stored, logged or returned).
+    // Persisted through the host so COMPANY_CHANGED also holds across an API restart.
+    private string? _identity;
+    private bool _storeLoaded;
+    private int _identityTriedGeneration = -1;
+    private bool _companyChanged;
+    // A COM attempt (reset or login) that passed its time limit and still runs; no new attempt starts meanwhile.
+    private Task? _abandoned;
+    // An IsLogin call or identity read that passed its time limit; the app counts as not responding meanwhile.
+    private Task? _pendingProbe;
+    private object? _pendingProbeApp;
+    private bool _pendingIsIdentityRead;
+
+    public SqlAccountFactory(
+        SqlAccountRecoveryOptions? options = null,
+        ILogger<SqlAccountFactory>? logger = null,
+        ISqlAccountComHost? host = null,
+        IRecoveryClock? clock = null)
+    {
+        _enabled = options?.Enabled ?? false;
+        _logger = (ILogger?)logger ?? NullLogger.Instance;
+        _host = host ?? new SqlAccountComHost();
+        _clock = clock ?? new SystemRecoveryClock();
+    }
+
+    public int Generation { get { lock (_sync) return _generation; } }
+
+    public bool RecoveryEnabled => _enabled;
+
     public dynamic GetInstance(bool autoLogin = true)
+    {
+        if (!_enabled)
+            return GetInstanceLegacy(autoLogin);
+
+        if (_depth.Value > 0)
+        {
+            // Inside a guarded operation: never reset here, the caller owns the session.
+            return _app ?? throw new SqlAccountRecoveryException(SqlAccountErrorCodes.DbConnectionLost, "There is no SQL Account session.");
+        }
+
+        // Outside a guarded operation: make sure a working session exists, then hand it out as before.
+        Acquire();
+        ReleaseGate();
+        return _app!;
+    }
+
+    /// <summary>
+    /// A read: recovers and retries once when the session is lost. Nested calls run as they are.
+    /// retry: false is for a statement that may write (POST query that is not SELECT or WITH).
+    /// </summary>
+    public T Read<T>(Func<T> operation, bool retry = true)
+    {
+        if (!_enabled || _depth.Value > 0)
+            return operation();
+
+        for (var attempt = 0; ; attempt++)
+        {
+            var generation = Acquire();
+            Exception lost;
+            _depth.Value++;
+            try
+            {
+                var result = operation();
+                Confirm(generation);
+                return result;
+            }
+            catch (Exception e) when (SqlAccountSessionClassifier.IsSessionLost(e))
+            {
+                lost = e;
+            }
+            finally
+            {
+                _depth.Value--;
+                ReleaseGate();
+            }
+            MarkLost(generation, "CONNECTION_LOST");
+            if (!retry)
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.WriteResultUnknown,
+                    "The connection to SQL Account was lost while running a statement that is not a SELECT. It may have run; check before sending it again.", lost);
+            if (attempt > 0)
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.DbConnectionLost,
+                    "The connection to the SQL Account database was lost.", lost);
+        }
+    }
+
+    /// <summary>A write: one unit, never retried. The error code says whether Save() was reached.</summary>
+    public T Write<T>(Func<SqlAccountWriteProgress, T> operation)
+    {
+        var progress = new SqlAccountWriteProgress();
+        if (!_enabled || _depth.Value > 0)
+            return operation(progress);
+
+        var generation = Acquire();
+        Exception lost;
+        _depth.Value++;
+        try
+        {
+            var result = operation(progress);
+            Confirm(generation);
+            return result;
+        }
+        catch (Exception e) when (SqlAccountSessionClassifier.IsSessionLost(e))
+        {
+            lost = e;
+        }
+        finally
+        {
+            _depth.Value--;
+            ReleaseGate();
+        }
+        MarkLost(generation, "CONNECTION_LOST");
+        throw progress.SaveStarted
+            ? new SqlAccountRecoveryException(SqlAccountErrorCodes.WriteResultUnknown,
+                "The connection to SQL Account was lost during or after saving. Check whether the document exists before sending it again.", lost)
+            : new SqlAccountRecoveryException(SqlAccountErrorCodes.WriteNotSaved,
+                "The connection to SQL Account was lost before saving. Nothing was saved; the request can be sent again.", lost);
+    }
+
+    /// <summary>
+    /// POST /api/app/login with recovery on. Works from every state (lost, dead COM, login required, company changed,
+    /// backoff). A healthy session is logged out first; a lost or dead one is dropped without Logout().
+    /// On failure the old baseline identity and the blocking flags are kept. COM steps are time-limited.
+    /// </summary>
+    public void ExplicitLogin(string username, string password)
+    {
+        if (_depth.Value > 0)
+            throw new InvalidOperationException("Cannot log in from inside another SQL Account operation.");
+
+        lock (_sync)
+        {
+            WaitWhileResetting(_clock.UtcNow + ResetWaitLimit);
+            ThrowIfAbandonedAttemptRunning();
+            _resetting = true;
+        }
+        try
+        {
+            if (!WaitForOperations())
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.RecoveryInProgress,
+                    "Other SQL Account requests did not finish within 30 seconds. Nothing was changed; try again.");
+
+            var old = (object?)_app;
+            bool lost;
+            lock (_sync) lost = _lost || (old != null && IsIdentityReadPending(old));
+            var logoutFirst = false;
+            if (old != null && !lost)
+            {
+                var probe = ProbeSession(old);
+                if (probe == SqlAccountProbeResult.NotResponding)
+                    throw new SqlAccountRecoveryException(SqlAccountErrorCodes.SqlAccountNotResponding, NotRespondingMessage);
+                logoutFirst = probe == SqlAccountProbeResult.Ok;
+            }
+
+            if (old != null)
+            {
+                // From here the old session is gone, whatever happens next; a later automatic reset still checks the baseline.
+                lock (_sync)
+                {
+                    _app = null;
+                    if (!_lost) { _lost = true; _lostReason = "EXPLICIT_LOGIN"; }
+                }
+            }
+
+            var (app, identity) = RunComBounded(() =>
+            {
+                if (logoutFirst)
+                {
+                    try { ((dynamic)old!).Logout(); } catch { }
+                }
+                if (old != null) { try { _host.Release(old); } catch { } }
+                return CreateAndLogin(username, password, allowUnreadableIdentity: true);
+            });
+
+            lock (_sync)
+            {
+                _app = app;
+                _generation++;
+                _identity = identity;
+                _identityTriedGeneration = identity == null ? -1 : _generation;
+                _storeLoaded = true;
+                // Replaced under the lock so a late identity read of an older generation cannot overwrite it.
+                if (identity != null) SaveStoredHash(identity); else ClearStoredHash();
+                _companyChanged = false;
+                _lost = false;
+                _loginRequired = false;
+                _failedResets = 0;
+                _unconfirmedGeneration = -1;
+                _backoffUntil = DateTime.MinValue;
+            }
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                _resetting = false;
+                Monitor.PulseAll(_sync);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Enters the shared gate with a working session and returns its generation. One deadline covers every wait:
+    /// a request that waited longer than ResetWaitLimit in total does not start.
+    /// </summary>
+    private int Acquire()
+    {
+        var deadline = _clock.UtcNow + ResetWaitLimit;
+        var resetDone = false;
+        while (true)
+        {
+            object? app = null;
+            int generation = 0;
+            bool needReset;
+            lock (_sync)
+            {
+                WaitWhileResetting(deadline);
+                if (_companyChanged)
+                    throw new SqlAccountRecoveryException(SqlAccountErrorCodes.CompanyChanged, CompanyChangedMessage);
+                if (_loginRequired)
+                    throw new SqlAccountRecoveryException(SqlAccountErrorCodes.LoginRequired,
+                        "Automatic login to SQL Account is stopped. Log in through /api/app/login." + NothingSent);
+                needReset = _app == null || _lost;
+                if (needReset)
+                {
+                    if (resetDone)
+                        throw new SqlAccountRecoveryException(SqlAccountErrorCodes.DbConnectionLost,
+                            "The SQL Account session was lost again right after reconnecting." + NothingSent);
+                    var now = _clock.UtcNow;
+                    if (now < _backoffUntil)
+                        throw new SqlAccountRecoveryException(SqlAccountErrorCodes.RecoveryBackoff,
+                            $"Reconnecting to SQL Account failed; the next attempt is in {Math.Ceiling((_backoffUntil - now).TotalSeconds)} seconds." + NothingSent);
+                    ThrowIfAbandonedAttemptRunning();
+                    _resetting = true;
+                }
+                else
+                {
+                    _active++;
+                    app = _app;
+                    generation = _generation;
+                }
+            }
+
+            if (needReset)
+            {
+                Reset();
+                resetDone = true;
+                continue;
+            }
+
+            var probe = ProbeSession(app!);
+            if (probe == SqlAccountProbeResult.Ok && !CaptureIdentityOnce(app!, generation))
+                probe = SqlAccountProbeResult.NotResponding;
+            if (probe == SqlAccountProbeResult.Ok)
+            {
+                if (_clock.UtcNow > deadline)
+                {
+                    ReleaseGate();
+                    throw new SqlAccountRecoveryException(SqlAccountErrorCodes.RecoveryInProgress,
+                        "The request waited more than 30 seconds for SQL Account and was not started." + NothingSent);
+                }
+                return generation;
+            }
+
+            ReleaseGate();
+            if (probe == SqlAccountProbeResult.NotResponding)
+            {
+                bool identityRead;
+                lock (_sync) identityRead = IsIdentityReadPending(app!);
+                // Decision Q1: never close SQL Account that a person may be using. Level 2 (story 2.5) may handle this.
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.SqlAccountNotResponding,
+                    identityRead ? IdentityReadHangingMessage : NotRespondingMessage);
+            }
+            MarkLost(generation, probe == SqlAccountProbeResult.LoggedOut ? "LOGGED_OUT" : "COM_FAILED");
+            if (resetDone)
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.DbConnectionLost,
+                    "SQL Account still reports the session as lost after reconnecting." + NothingSent);
+        }
+    }
+
+    /// <summary>Level 1 reset. The caller has set _resetting.</summary>
+    private void Reset()
+    {
+        string reason;
+        string? baseline;
+        bool lostSession;
+        lock (_sync)
+        {
+            lostSession = _lost;
+            reason = _lost ? _lostReason : "NO_SESSION";
+            baseline = _identity;
+        }
+        var stopwatch = Stopwatch.StartNew();
+        var result = "failed";
+        try
+        {
+            if (!WaitForOperations())
+            {
+                // A hung operation keeps the gate: count a failed reset so later requests fail fast instead of each waiting 30 s.
+                result = "timeout";
+                lock (_sync) EnterBackoff();
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.DbConnectionLost,
+                    "Reconnecting to SQL Account was given up: other requests did not finish within 30 seconds." + NothingSent);
+            }
+
+            // The old app is released inside the bounded COM step below, or in the background when no step follows.
+            var old = (object?)_app;
+            _app = null;
+
+            if (lostSession && baseline == null)
+            {
+                ReleaseInBackground(old);
+                // Without the identity of the lost session a reset could silently move writes to another company.
+                result = "identity_unknown";
+                lock (_sync) _loginRequired = true;
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.LoginRequired,
+                    "The SQL Account session was lost and the API cannot confirm which company it used. Log in through /api/app/login to continue." + NothingSent);
+            }
+
+            bool loadStore;
+            lock (_sync) loadStore = baseline == null && !_storeLoaded;
+            if (loadStore)
+            {
+                string? stored;
+                try { stored = _host.LoadIdentityHash(); }
+                catch { stored = ""; }
+                if (stored != null && !IsValidHash(stored))
+                {
+                    // A store that exists but cannot be trusted is not the same as no store.
+                    ReleaseInBackground(old);
+                    result = "identity_store_unreadable";
+                    lock (_sync) _loginRequired = true;
+                    throw new SqlAccountRecoveryException(SqlAccountErrorCodes.LoginRequired, CompanyUnknownMessage);
+                }
+                baseline = stored?.ToLowerInvariant();
+                lock (_sync)
+                {
+                    _storeLoaded = true;
+                    _identity = baseline;
+                }
+            }
+
+            // Level 2 extension point: once story 1.1 shows level 1 is not enough, close the SQLACC process
+            // that this API started (never one a person uses, story 2.5) and run level 1 again.
+
+            var credentials = _host.LoadCredentials();
+            if (credentials.Count < 2)
+            {
+                ReleaseInBackground(old);
+                result = "login_required";
+                lock (_sync) _loginRequired = true;
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.LoginRequired, MissingCredentialsMessage + NothingSent);
+            }
+
+            (object app, string? identity) created;
+            try
+            {
+                // With a baseline the identity must be read and match; without one (first start) an unreadable identity is accepted.
+                created = RunComBounded(() =>
+                {
+                    if (old != null) { try { _host.Release(old); } catch { } }
+                    return CreateAndLogin(credentials[0], credentials[1], allowUnreadableIdentity: baseline == null);
+                });
+            }
+            catch (SqlAccountRecoveryException)
+            {
+                // Abandoned after ComCallLimit; no new attempt starts while it still runs.
+                result = "abandoned";
+                lock (_sync) EnterBackoff();
+                throw;
+            }
+            catch (Exception e) when (SqlAccountSessionClassifier.IsWrongPassword(e))
+            {
+                result = "login_required";
+                lock (_sync) _loginRequired = true;
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.LoginRequired,
+                    "SQL Account refused the stored login. Automatic login is stopped until someone logs in through /api/app/login." + NothingSent, e);
+            }
+
+            if (baseline != null && created.identity != baseline)
+            {
+                ReleaseInBackground(created.app);
+                result = "company_changed";
+                lock (_sync) _companyChanged = true;
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.CompanyChanged, CompanyChangedMessage);
+            }
+
+            lock (_sync)
+            {
+                _app = created.app;
+                _generation++;
+                _identity = created.identity;
+                _identityTriedGeneration = created.identity == null ? -1 : _generation;
+                if (baseline == null && created.identity != null) SaveStoredHash(created.identity);
+                _lost = false;
+                _backoffUntil = DateTime.MinValue;
+                _unconfirmedGeneration = _generation;
+            }
+            result = "ok";
+        }
+        catch (SqlAccountRecoveryException)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            TimeSpan delay;
+            lock (_sync) delay = EnterBackoff();
+            throw new SqlAccountRecoveryException(SqlAccountErrorCodes.DbConnectionLost,
+                $"Reconnecting to SQL Account failed; the next attempt is in {delay.TotalSeconds:0} seconds." + NothingSent, e);
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                _resetting = false;
+                Monitor.PulseAll(_sync);
+            }
+            _logger.LogWarning(
+                "SQL Account session reset: reason={Reason} level={Level} result={Result} durationMs={DurationMs}",
+                reason, 1, result, stopwatch.ElapsedMilliseconds);
+        }
+    }
+
+    /// <summary>
+    /// Creates an app, logs in and reads the database identity. With allowUnreadableIdentity, an identity read that
+    /// fails for another reason than a lost session is replaced by a small check read and the identity is null.
+    /// Releases the app itself when a step fails.
+    /// </summary>
+    private (object app, string? identity) CreateAndLogin(string username, string password, bool allowUnreadableIdentity)
+    {
+        object app = _host.CreateApp();
+        try
+        {
+            _host.Login(app, username, password);
+            try
+            {
+                return (app, HashIdentity(_host.ReadDatabaseIdentity(app)));
+            }
+            catch (Exception e) when (allowUnreadableIdentity && !SqlAccountSessionClassifier.IsSessionLost(e))
+            {
+                _host.VerifyConnection(app);
+                return (app, null);
+            }
+        }
+        catch
+        {
+            try { _host.Release(app); } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs COM steps on a thread-pool (MTA) thread, as the probe does, and waits at most ComCallLimit on the injected clock.
+    /// A hung call cannot be cancelled: the attempt is abandoned, no new attempt starts while it runs, and a late
+    /// result is released, never installed.
+    /// </summary>
+    private (object app, string? identity) RunComBounded(Func<(object app, string? identity)> work)
+    {
+        var task = Task.Run(work);
+        if (!WaitBounded(task, ComCallLimit))
+        {
+            lock (_sync) _abandoned = task;
+            task.ContinueWith(t =>
+            {
+                if (t.Status == TaskStatus.RanToCompletion) { try { _host.Release(t.Result.app); } catch { } }
+                else _ = t.Exception;
+                lock (_sync) if (_abandoned == t) _abandoned = null;
+            }, TaskScheduler.Default);
+            throw new SqlAccountRecoveryException(SqlAccountErrorCodes.SqlAccountNotResponding,
+                "SQL Account did not answer while logging in; the attempt was abandoned. Close any SQL Account dialog, then try again." + NothingSent);
+        }
+        return task.GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Releases an app without blocking the state machine. While the release still runs it counts as the abandoned
+    /// attempt, so no new reset or login starts on top of a hung proxy. Call with _resetting set (no attempt running).
+    /// </summary>
+    private void ReleaseInBackground(object? app)
+    {
+        if (app == null) return;
+        var task = Task.Run(() => { try { _host.Release(app); } catch { } });
+        if (task.Wait(WaitSlice)) return;   // a normal release is instant; only a hanging one counts
+        lock (_sync) if (!task.IsCompleted) _abandoned = task;
+        task.ContinueWith(t => { lock (_sync) if (_abandoned == t) _abandoned = null; }, TaskScheduler.Default);
+    }
+
+    /// <summary>IsLogin with a time limit. While an earlier probe of the same app still hangs, answers NotResponding at once.</summary>
+    private SqlAccountProbeResult ProbeSession(object app)
+    {
+        lock (_sync)
+        {
+            if (_pendingProbe != null && !_pendingProbe.IsCompleted && ReferenceEquals(_pendingProbeApp, app))
+                return SqlAccountProbeResult.NotResponding;
+        }
+        var task = Task.Run(() => _host.IsLogin(app));
+        if (!WaitBounded(task, ProbeLimit))
+        {
+            lock (_sync)
+            {
+                _pendingProbe = task;
+                _pendingProbeApp = app;
+                _pendingIsIdentityRead = false;
+            }
+            task.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            return SqlAccountProbeResult.NotResponding;
+        }
+        if (task.IsFaulted) { _ = task.Exception; return SqlAccountProbeResult.Failed; }
+        return task.Result ? SqlAccountProbeResult.Ok : SqlAccountProbeResult.LoggedOut;
+    }
+
+    /// <summary>Waits for a task, at most the limit measured on the injected clock.</summary>
+    private bool WaitBounded(Task task, TimeSpan limit)
+    {
+        var deadline = _clock.UtcNow + limit;
+        while (!((IAsyncResult)task).AsyncWaitHandle.WaitOne(WaitSlice))
+        {
+            if (_clock.UtcNow >= deadline)
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>Call inside lock(_sync).</summary>
+    private void ThrowIfAbandonedAttemptRunning()
+    {
+        if (_abandoned != null && !_abandoned.IsCompleted)
+            throw new SqlAccountRecoveryException(SqlAccountErrorCodes.SqlAccountNotResponding,
+                "An earlier login to SQL Account is still hanging. Close any SQL Account dialog, then try again." + NothingSent);
+    }
+
+    /// <summary>Call inside lock(_sync). Waits for a running reset or login, at most until the deadline.</summary>
+    private void WaitWhileResetting(DateTime deadline)
+    {
+        while (_resetting)
+        {
+            if (_clock.UtcNow >= deadline)
+                throw new SqlAccountRecoveryException(SqlAccountErrorCodes.RecoveryInProgress,
+                    "Reconnecting to SQL Account is taking too long; try again." + NothingSent);
+            Monitor.Wait(_sync, WaitSlice);
+        }
+    }
+
+    /// <summary>Call inside lock(_sync). Counts a failed reset and starts the next backoff period.</summary>
+    private TimeSpan EnterBackoff()
+    {
+        var delay = BackoffSchedule[Math.Min(_failedResets, BackoffSchedule.Length - 1)];
+        _failedResets++;
+        _backoffUntil = _clock.UtcNow + delay;
+        _unconfirmedGeneration = -1;
+        return delay;
+    }
+
+    /// <summary>With _resetting set, waits until no operation holds the gate. False after 30 s.</summary>
+    private bool WaitForOperations()
+    {
+        lock (_sync)
+        {
+            var deadline = _clock.UtcNow + ResetWaitLimit;
+            while (_active > 0)
+            {
+                if (_clock.UtcNow >= deadline)
+                    return false;
+                Monitor.Wait(_sync, WaitSlice);
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Captures the identity once per generation when none is known (e.g. it could not be read at login), within
+    /// IdentityReadLimit. False when the read hangs: the app then counts as not responding until the read ends.
+    /// </summary>
+    private bool CaptureIdentityOnce(object app, int generation)
+    {
+        lock (_sync)
+        {
+            if (_identity != null || _identityTriedGeneration == generation) return true;
+            _identityTriedGeneration = generation;
+        }
+        // The task stores the identity itself, so a late read still sets it if no reset or login happened meanwhile.
+        var task = Task.Run(() =>
+        {
+            var identity = HashIdentity(_host.ReadDatabaseIdentity(app));
+            lock (_sync)
+            {
+                if (_identity != null || _generation != generation) return;
+                _identity = identity;
+                SaveStoredHash(identity);
+            }
+        });
+        if (!WaitBounded(task, IdentityReadLimit))
+        {
+            // Not a lost session: the database may only be slow. The explicit login may drop this app.
+            lock (_sync)
+            {
+                _pendingProbe = task;
+                _pendingProbeApp = app;
+                _pendingIsIdentityRead = true;
+            }
+            task.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            return false;
+        }
+        if (task.IsFaulted) _ = task.Exception;
+        return true;
+    }
+
+    /// <summary>Call inside lock(_sync).</summary>
+    private bool IsIdentityReadPending(object app) =>
+        _pendingIsIdentityRead && _pendingProbe != null && !_pendingProbe.IsCompleted && ReferenceEquals(_pendingProbeApp, app);
+
+    public static string HashIdentity(string identity) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity))).ToLowerInvariant();
+
+    private static bool IsValidHash(string value) =>
+        value.Length == 64 && value.All(c => Uri.IsHexDigit(c));
+
+    /// <summary>A failed save never fails the request; the warning names no path.</summary>
+    private void SaveStoredHash(string hash)
+    {
+        try { _host.SaveIdentityHash(hash); }
+        catch (Exception e) { _logger.LogWarning("Could not store the company identity hash: {Error}", e.GetType().Name); }
+    }
+
+    private void ClearStoredHash()
+    {
+        try { _host.ClearIdentityHash(); }
+        catch (Exception e) { _logger.LogWarning("Could not remove the stored company identity hash: {Error}", e.GetType().Name); }
+    }
+
+    /// <summary>The session of this generation served an operation: the reset that made it really worked.</summary>
+    private void Confirm(int generation)
+    {
+        lock (_sync)
+        {
+            if (generation != _unconfirmedGeneration) return;
+            _unconfirmedGeneration = -1;
+            _failedResets = 0;
+        }
+    }
+
+    private void ReleaseGate()
+    {
+        lock (_sync)
+        {
+            _active--;
+            Monitor.PulseAll(_sync);
+        }
+    }
+
+    /// <summary>Marks a generation lost once. A loss before the new session served anything counts as a failed reset.</summary>
+    private void MarkLost(int generation, string reason)
+    {
+        lock (_sync)
+        {
+            if (generation != _generation || _lost) return;
+            _lost = true;
+            _lostReason = reason;
+            if (generation == _unconfirmedGeneration)
+                EnterBackoff();
+        }
+    }
+
+    /// <summary>Behaviour before self-recovery (Recovery:Enabled false): closes every SQLACC process on a hang or logout.</summary>
+    private dynamic GetInstanceLegacy(bool autoLogin)
     {
         if (_app != null)
         {
-            try {
-                var comResponsiveChecker = SystemHelper.IsComObjectResponsive(() => _app.IsLogin, TimeSpan.FromSeconds(5));
-                if (!comResponsiveChecker || !_app.IsLogin) {
+            try
+            {
+                if (_host.Probe(_app) != SqlAccountProbeResult.Ok)
                     throw new Exception();
-                }
                 return _app;
             }
-            catch {
-                SystemHelper.EndProcess("SQLACC");
-                Thread.Sleep(5000);
+            catch
+            {
+                _host.CloseSqlAccount();
+                _clock.Sleep(TimeSpan.FromSeconds(5));
                 _app = null;
             }
         }
 
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        _app = _host.CreateApp();
+        if (autoLogin)
         {
-
-            var lBizType = Type.GetTypeFromProgID("SQLAcc.BizApp");
-
-            if (lBizType == null)
-                throw new Exception("Cannot load SQLAcc.BizApp Assembly.");
-
-            _app = Activator.CreateInstance(lBizType);
-            if (autoLogin)
-            {
-                var loginInfo = SqlAccountLoginHelper.ReLogin();
-                if (loginInfo.Count == 0)
-                    throw new Exception("The login information in the credentials file is invalid or outdated. Please log in again to refresh your credentials.");
-                var username = loginInfo[0];
-                var password = loginInfo[1];
-                _app!.Login(username, password);
-            }
-
-            if (_app == null)
-                throw new Exception("Cannot create instance of SQLAcc.BizApp.");
-
-            return _app!;
+            var loginInfo = _host.LoadCredentials();
+            if (loginInfo.Count == 0)
+                throw new Exception(MissingCredentialsMessage);
+            _host.Login(_app, loginInfo[0], loginInfo[1]);
         }
-        else
-        {
-            throw new NotSupportedException("SQLAcc.BizApp is not supported on this platform.");
-        }
+        return _app!;
     }
 
     public void Dispose()
     {
-        if (_app != null)
-        {
-            System.Runtime.InteropServices.Marshal.ReleaseComObject(_app);
-        }
+        _host.Release(_app);
     }
 
     public void Release()
     {
-        System.Runtime.InteropServices.Marshal.ReleaseComObject(_app);
+        _host.Release(_app);
         _app = null;
     }
-
 }

@@ -18,6 +18,8 @@ namespace SqlAccountRestAPI.Helpers;
 public class SqlAccountLoginHelper : SqlAccountORM
 {
     static private readonly string _credentialsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),ApplicationConstants.APPLICATION_NAME,"credentials.enc");
+    /// <summary>The folder of credentials.enc; the company identity hash is kept beside it.</summary>
+    static public string CredentialsFolder => Path.GetDirectoryName(_credentialsPath)!;
 
     public SqlAccountLoginHelper(SqlAccountFactory sqlAccountFactory) 
         : base(sqlAccountFactory)
@@ -32,6 +34,10 @@ public class SqlAccountLoginHelper : SqlAccountORM
         {
             base.Login(username, password);
         }
+        catch (SqlAccountRecoveryException)
+        {
+            throw;
+        }
         catch (Exception e)
         {
             ClearStoredCredentials();
@@ -43,6 +49,11 @@ public class SqlAccountLoginHelper : SqlAccountORM
         try{
             base.Login(username, password);
             SaveEncryptedCredentials(username, password);
+        }
+        catch (SqlAccountRecoveryException)
+        {
+            // Keeps its errorCode; credentials are not saved because the login was not accepted.
+            throw;
         }
         catch (Exception e)
         {

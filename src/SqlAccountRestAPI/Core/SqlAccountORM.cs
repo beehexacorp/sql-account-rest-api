@@ -18,6 +18,11 @@ public class SqlAccountORM : IDisposable
         // TODO: 
         // 1. Store the User & Password in an encrypted file
         // 2. Whenever an application is stopped and restarted, it must re-login using the cached Username & Password    
+        if (_factory.RecoveryEnabled)
+        {
+            _factory.ExplicitLogin(username, password);
+            return;
+        }
         dynamic app = _factory.GetInstance(autoLogin: false);
         if (app.IsLogin == true)
         {
@@ -27,7 +32,44 @@ public class SqlAccountORM : IDisposable
             app = _factory.GetInstance(autoLogin: false);
         }
         app.Login(username, password);
+    }
 
+    /// <summary>Runs a read through the session manager: recovered and retried once when the session is lost.</summary>
+    public T Read<T>(Func<T> operation, bool retry = true) => _factory.Read(operation, retry);
+
+    /// <summary>Runs a write as one unit; call progress.BeforeSave() right before Save().</summary>
+    public T Write<T>(Func<SqlAccountWriteProgress, T> operation) => _factory.Write(operation);
+
+    /// <summary>True when the statement starts with SELECT or WITH, after whitespace and comments.</summary>
+    public static bool IsReadOnlySql(string? sql)
+    {
+        var s = sql ?? "";
+        var i = 0;
+        while (true)
+        {
+            while (i < s.Length && char.IsWhiteSpace(s[i])) i++;
+            if (string.CompareOrdinal(s, i, "--", 0, 2) == 0)
+            {
+                var end = s.IndexOf('\n', i);
+                if (end < 0) return false;
+                i = end + 1;
+            }
+            else if (string.CompareOrdinal(s, i, "/*", 0, 2) == 0)
+            {
+                var end = s.IndexOf("*/", i + 2, StringComparison.Ordinal);
+                if (end < 0) return false;
+                i = end + 2;
+            }
+            else break;
+        }
+        return StartsWithKeyword(s, i, "SELECT") || StartsWithKeyword(s, i, "WITH");
+    }
+
+    private static bool StartsWithKeyword(string s, int index, string keyword)
+    {
+        if (string.Compare(s, index, keyword, 0, keyword.Length, StringComparison.OrdinalIgnoreCase) != 0) return false;
+        var next = index + keyword.Length;
+        return next == s.Length || !(char.IsLetterOrDigit(s[next]) || s[next] == '_' || s[next] == '$');
     }
 
     public SqlAccountBizObject FindBizObject(string name)
@@ -39,18 +81,21 @@ public class SqlAccountORM : IDisposable
 
     public IEnumerable<string> GetFields(string entityType, int limit, int offset)
     {
-        dynamic app = _factory.GetInstance();
-        var fields = app.DBManager.NewDataSet($@"SELECT * 
+        return Read<IEnumerable<string>>(() =>
+        {
+            dynamic app = _factory.GetInstance();
+            var fields = app.DBManager.NewDataSet($@"SELECT * 
 FROM {entityType}
 OFFSET 0 ROWS
 FETCH NEXT 1 ROWS ONLY").Fields;
+            return ((IEnumerable<string>)FieldIterator(fields)).ToList();
+        });
         // var results = new List<string>();
         // foreach (var field in fields)
         // {
         //     results.Add(field.FieldName);
         // }
         // return results;
-        return FieldIterator(fields);
     }
 
     public dynamic CreateDataset(string sql)
@@ -61,6 +106,11 @@ FETCH NEXT 1 ROWS ONLY").Fields;
     }
 
     public IDictionary<string, object>? QueryFirstOrDefault(string sql, IDictionary<string, object?>? @params = null)
+    {
+        return Read(() => QueryFirstOrDefaultUnguarded(sql));
+    }
+
+    private IDictionary<string, object>? QueryFirstOrDefaultUnguarded(string sql)
     {
         sql = $@"{sql}
 OFFSET 0 ROWS
@@ -87,19 +137,22 @@ FETCH NEXT 1 ROWS ONLY";
         {
             if (dataset != null)
             {
-                System.Runtime.InteropServices.Marshal.ReleaseComObject(dataset);
+                SqlAccountComHost.ReleaseComObject(dataset);
             }
         }
     }
 
     public IEnumerable<IDictionary<string, object>> Query(string sql, int offset = 0, int limit = 100)
     {
-        var results = new List<IDictionary<string, object>>();
-        foreach (var item in AsIterator(sql, offset, limit))
+        return Read(() =>
         {
-            results.Add(item);
-        }
-        return results;
+            var results = new List<IDictionary<string, object>>();
+            foreach (var item in AsIterator(sql, offset, limit))
+            {
+                results.Add(item);
+            }
+            return results;
+        });
     }
     public IEnumerable<IDictionary<string, object>> AsIterator(string sql, int offset = 0, int limit = 100)
     {
@@ -130,7 +183,7 @@ FETCH NEXT {limit} ROWS ONLY";
         {
             if (dataset != null)
             {
-                System.Runtime.InteropServices.Marshal.ReleaseComObject(dataset);
+                SqlAccountComHost.ReleaseComObject(dataset);
             }
         }
     }
@@ -153,7 +206,7 @@ FETCH NEXT {limit} ROWS ONLY";
         int offset
     )
     {
-        var results = AsIterator(sql, offset, limit)
+        return Read(() => AsIterator(sql, offset, limit)
             .GroupBy(x => x[groupBy].ToString()!)
             .Select(groupped =>
             {
@@ -171,8 +224,7 @@ FETCH NEXT {limit} ROWS ONLY";
                 customerItem.Add(cdsName, childrenDataset);
                 return customerItem;
             })
-            .ToList();
-        return results;
+            .ToList());
     }
     public void Dispose()
     {

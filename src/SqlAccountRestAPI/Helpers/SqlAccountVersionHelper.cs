@@ -15,8 +15,11 @@ public class SqlAccountVersionHelper
         
     };
     public string GetRunningVersion() {
-        var app = _factory.GetInstance();
-        return app.Version;
+        return _factory.Read(() =>
+        {
+            var app = _factory.GetInstance();
+            return (string)app.Version;
+        });
     }
     public List<string>? GetConfig(string version, string entityType, string functionCall)
     {

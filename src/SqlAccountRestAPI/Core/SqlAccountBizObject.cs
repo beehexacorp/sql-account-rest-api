@@ -18,7 +18,7 @@ public class SqlAccountBizObject : IDisposable
         {
             return;
         }
-        System.Runtime.InteropServices.Marshal.ReleaseComObject(_bizObject);
+        SqlAccountComHost.ReleaseComObject(_bizObject);
     }
 
     public dynamic FindDataset(string datasetName)

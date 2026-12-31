@@ -65,7 +65,9 @@ builder.Services.AddSwaggerGen(options =>
     options.ParameterFilter<ExampleParameterFilter>();
 });
 
-builder.Services.AddSingleton<SqlAccountFactory>();
+builder.Services.AddSingleton(provider => new SqlAccountFactory(
+    new SqlAccountRecoveryOptions { Enabled = builder.Configuration.GetValue("Recovery:Enabled", false) },
+    provider.GetRequiredService<ILogger<SqlAccountFactory>>()));
 builder.Services.AddSingleton<SqlAccountORM>(provider =>
 {
     var sqlAccountFactory = provider.GetRequiredService<SqlAccountFactory>();
@@ -171,10 +173,7 @@ app.UseExceptionHandler(a => a.Run(async context =>
             logger.LogError(exception?.ToString());
             context.Response.ContentType = "application/json";
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
-            await context.Response.WriteAsync(JsonSerializer.Serialize(new
-            {
-                errorMessage = exception?.InnerException?.Message ?? exception?.Message
-            }));
+            await context.Response.WriteAsync(JsonSerializer.Serialize(SqlAccountRestAPI.Controllers.SqlAccountErrorResponse.CreateForHandler(exception)));
         }));
 
 var applicationLifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();

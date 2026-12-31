@@ -1,0 +1,257 @@
+using System.Collections.Concurrent;
+using SqlAccountRestAPI.Core;
+
+namespace SqlAccountRestAPI.Tests;
+
+/// <summary>Shared state of the fake SQL Account: counters, an event log and fault hooks.</summary>
+public class FakeWorld
+{
+    public ConcurrentQueue<string> Log { get; } = new();
+    public int SaveCount;
+    public int NewDataSetCount;
+    public int LastAppId;
+    /// <summary>(appId, operation, argument) → exception to throw, or null.</summary>
+    public Func<int, string, string, Exception?> Fault { get; set; } = (_, _, _) => null;
+    /// <summary>Called before the fault check; lets a test block an operation.</summary>
+    public Action<int, string> Hook { get; set; } = (_, _) => { };
+    public Func<string, List<Dictionary<string, object>>> Rows { get; set; } = DefaultRows;
+
+    public void Call(int appId, string operation, string argument = "")
+    {
+        Hook(appId, operation);
+        var fault = Fault(appId, operation, argument);
+        if (fault != null) throw fault;
+    }
+
+    public static List<Dictionary<string, object>> DefaultRows(string sql)
+    {
+        if (sql.Contains("OFFSET 100")) return new();
+        return new() { new() { ["DOCKEY"] = 1, ["DOCNO"] = "D1", ["CODE"] = "C1", ["DOCAMT"] = 10, ["DTLKEY"] = 5, ["AMOUNT"] = 10 } };
+    }
+
+    public static Exception Lost() => new Exception("Error writing data to the connection.");
+}
+
+public class FakeField
+{
+    private readonly FakeWorld _world;
+    private readonly int _appId;
+    private object? _value;
+    public FakeField(FakeWorld world, int appId, string name, object? value) { _world = world; _appId = appId; FieldName = name; _value = value; }
+    public string FieldName { get; }
+    public object? value
+    {
+        get { _world.Call(_appId, "FieldRead", FieldName); return _value; }
+        set { _world.Call(_appId, "FieldWrite", FieldName); _value = value; }
+    }
+    public string? AsString => _value?.ToString();
+    public object? AsFloat { get; set; }
+}
+
+public class FakeFields
+{
+    private readonly List<FakeField> _fields;
+    public FakeFields(List<FakeField> fields) { _fields = fields; }
+    public int Count => _fields.Count;
+    public FakeField Items(int i) => _fields[i];
+}
+
+/// <summary>A query result or a biz object dataset.</summary>
+public class FakeDataset
+{
+    private readonly FakeWorld _world;
+    private readonly int _appId;
+    private readonly List<Dictionary<string, object>> _rows;
+    private readonly Dictionary<string, FakeField> _edit = new();
+    private int _index;
+    public FakeDataset(FakeWorld world, int appId, List<Dictionary<string, object>> rows) { _world = world; _appId = appId; _rows = rows; }
+    public void First() => _index = 0;
+    public void Next() => _index++;
+    public bool eof => _index >= _rows.Count;
+    public FakeFields Fields => _rows.Count > 0 && _index < _rows.Count
+        ? new FakeFields(_rows[_index].Select(kv => new FakeField(_world, _appId, kv.Key, kv.Value)).ToList())
+        : new FakeFields(_edit.Values.ToList());
+    public FakeField Findfield(string name)
+    {
+        if (!_edit.TryGetValue(name, out var field)) _edit[name] = field = new FakeField(_world, _appId, name, null);
+        return field;
+    }
+    public FakeField FindField(string name) => Findfield(name);
+    public int RecordCount => 0;
+    public void Post() => _world.Call(_appId, "Post");
+    public void Edit() { }
+    public void Append() { }
+    public bool Locate(string keys, object values, bool a, bool b) => false;
+}
+
+public class FakeDbManager
+{
+    private readonly FakeWorld _world;
+    private readonly int _appId;
+    public FakeDbManager(FakeWorld world, int appId) { _world = world; _appId = appId; }
+    public FakeDataset NewDataSet(string sql)
+    {
+        Interlocked.Increment(ref _world.NewDataSetCount);
+        _world.LastAppId = _appId;
+        _world.Call(_appId, "NewDataSet", sql);
+        return new FakeDataset(_world, _appId, _world.Rows(sql));
+    }
+}
+
+public class FakeParam { public object? Value { get; set; } }
+public class FakeParams { public FakeParam Find(string name) => new(); }
+
+public class FakeDataSets
+{
+    private readonly FakeBizObject _owner;
+    public FakeDataSets(FakeBizObject owner) { _owner = owner; }
+    public FakeDataset Find(string name) => _owner.Dataset(name);
+}
+
+public class FakeBizObject
+{
+    private readonly FakeWorld _world;
+    private readonly int _appId;
+    private readonly Dictionary<string, FakeDataset> _datasets = new();
+    public FakeBizObject(FakeWorld world, int appId) { _world = world; _appId = appId; }
+    public FakeDataset Dataset(string name)
+    {
+        _world.Call(_appId, "DataSets.Find", name);
+        if (!_datasets.TryGetValue(name, out var ds)) _datasets[name] = ds = new FakeDataset(_world, _appId, new());
+        return ds;
+    }
+    public FakeDataSets DataSets => new(this);
+    public FakeParams Params => new();
+    public object FindKeyByRef(string key, string value) => 1;
+    public void New() => _world.Call(_appId, "New");
+    public void Open() { }
+    public void Edit() { }
+    public void Save()
+    {
+        Interlocked.Increment(ref _world.SaveCount);
+        _world.Log.Enqueue($"save@app{_appId}");
+        _world.Call(_appId, "Save");
+    }
+}
+
+public class FakeBizObjects
+{
+    private readonly FakeWorld _world;
+    private readonly int _appId;
+    public FakeBizObjects(FakeWorld world, int appId) { _world = world; _appId = appId; }
+    public FakeBizObject Find(string name) => new(_world, _appId);
+}
+
+public class FakeApp
+{
+    private readonly FakeWorld _world;
+    public FakeApp(FakeWorld world, int id) { _world = world; Id = id; }
+    public int Id { get; }
+    public int LogoutCalls;
+    public bool IsLogin { get; private set; }
+    public void Login(string user, string password) { IsLogin = true; }
+    public void Logout() { LogoutCalls++; IsLogin = false; }
+    public FakeDbManager DBManager => new(_world, Id);
+    public FakeBizObjects BizObjects => new(_world, Id);
+    public string Version => "1.0";
+}
+
+/// <summary>The identity hash file; shared between factories to simulate an API restart.</summary>
+public class FakeIdentityStore
+{
+    /// <summary>File content; null means no file.</summary>
+    public string? Content;
+    public Exception? LoadFault;
+    public Exception? SaveFault;
+    public int Calls;
+}
+
+public class FakeHost : ISqlAccountComHost
+{
+    public FakeIdentityStore Store { get; set; } = new();
+    public string? LoadIdentityHash()
+    {
+        Interlocked.Increment(ref Store.Calls);
+        if (Store.LoadFault != null) throw Store.LoadFault;
+        return Store.Content;
+    }
+    public void SaveIdentityHash(string hash)
+    {
+        Interlocked.Increment(ref Store.Calls);
+        if (Store.SaveFault != null) throw Store.SaveFault;
+        Store.Content = hash;
+    }
+    public void ClearIdentityHash()
+    {
+        Interlocked.Increment(ref Store.Calls);
+        Store.Content = null;
+    }
+    private readonly FakeWorld _world;
+    public FakeHost(FakeWorld world) { _world = world; }
+    public int Creates;
+    public int Probes;
+    public int IsLoginCalls;
+    public int Closes;
+    public int IdentityReads;
+    public int Verifies;
+    public ConcurrentBag<int> Released { get; } = new();
+    public List<FakeApp> Apps { get; } = new();
+    /// <summary>Hung COM calls block here until the test sets it.</summary>
+    public ManualResetEventSlim Gate { get; } = new();
+    public bool HangCreate { get; set; }
+    public bool HangLogin { get; set; }
+    public bool HangRelease { get; set; }
+    public SqlAccountProbeResult ProbeResult { get; set; } = SqlAccountProbeResult.Ok;
+    public Func<Exception?> LoginFault { get; set; } = () => null;
+    /// <summary>appId → identity; throwing means unreadable.</summary>
+    public Func<int, string> Identity { get; set; } = _ => "company-a";
+    public List<string> Credentials { get; set; } = new() { "user", "secret" };
+
+    public dynamic CreateApp()
+    {
+        var id = Interlocked.Increment(ref Creates);
+        _world.Log.Enqueue($"create{id}");
+        var app = new FakeApp(_world, id);
+        lock (Apps) Apps.Add(app);
+        if (HangCreate) Gate.Wait();
+        return app;
+    }
+    public bool IsLogin(dynamic app)
+    {
+        Interlocked.Increment(ref IsLoginCalls);
+        return ProbeResult switch
+        {
+            SqlAccountProbeResult.Ok => true,
+            SqlAccountProbeResult.LoggedOut => false,
+            SqlAccountProbeResult.NotResponding => Gate.Wait(Timeout.Infinite),
+            _ => throw new InvalidOperationException("RPC server is unavailable"),
+        };
+    }
+    public void VerifyConnection(dynamic app) => Interlocked.Increment(ref Verifies);
+    public SqlAccountProbeResult Probe(dynamic app) { Interlocked.Increment(ref Probes); return ProbeResult; }
+    public void Login(dynamic app, string username, string password)
+    {
+        if (HangLogin) Gate.Wait();
+        var fault = LoginFault();
+        if (fault != null) throw fault;
+        app.Login(username, password);
+    }
+    public string ReadDatabaseIdentity(dynamic app) { Interlocked.Increment(ref IdentityReads); return Identity((int)app.Id); }
+    public void Release(object? app)
+    {
+        if (HangRelease) Gate.Wait();
+        if (app is FakeApp fake) Released.Add(fake.Id);
+    }
+    public List<string> LoadCredentials() => Credentials;
+    public void CloseSqlAccount() => Interlocked.Increment(ref Closes);
+}
+
+public class FakeClock : IRecoveryClock
+{
+    private readonly object _sync = new();
+    private DateTime _now = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+    public List<TimeSpan> Sleeps { get; } = new();
+    public DateTime UtcNow { get { lock (_sync) return _now; } }
+    public void Advance(TimeSpan by) { lock (_sync) _now += by; }
+    public void Sleep(TimeSpan duration) { lock (_sync) Sleeps.Add(duration); }
+}

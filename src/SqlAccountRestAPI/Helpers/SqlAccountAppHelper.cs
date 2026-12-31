@@ -37,6 +37,8 @@ public class SqlAccountAppHelper
 
     public IEnumerable<SqlAccountModuleInfo> GetModules()
     {
+        return _microORM.Read<IEnumerable<SqlAccountModuleInfo>>(() =>
+        {
         dynamic app = _factory.GetInstance();
         var result = new List<SqlAccountModuleInfo>();
         for (int i = 0; i < app.Modules.Count; i++)
@@ -49,10 +51,13 @@ public class SqlAccountAppHelper
             });
         }
         return result;
+        });
     }
 
     public IEnumerable<SqlAccountActionInfo> GetActions()
     {
+        return _microORM.Read<IEnumerable<SqlAccountActionInfo>>(() =>
+        {
         dynamic app = _factory.GetInstance();
         var results = new List<SqlAccountActionInfo>();
         for (int i = 0; i < app.Actions.Count; i++)
@@ -63,10 +68,13 @@ public class SqlAccountAppHelper
             });
         }
         return results;
+        });
     }
 
     public IDictionary<string, object> GetBizObjects()
     {
+        return _microORM.Read<IDictionary<string, object>>(() =>
+        {
         dynamic app = _factory.GetInstance();
         var results = new Dictionary<string,object>();
         var bizObjects = new List<BizObjectInfo>();
@@ -79,10 +87,13 @@ public class SqlAccountAppHelper
         }
         results["bizObjects"] = bizObjects;
         return results;
+        });
     }
 
     public object? GetBizObjectInfo(string name)
     {
+        return _microORM.Read<object?>(() =>
+        {
         // TODO: implement this function
         // {
         //   "name": "...",
@@ -116,7 +127,7 @@ public class SqlAccountAppHelper
         for (int i = 0; i < datasets.Count; i++)
         {
             var dataset = datasets.Items(i);
-            var fields = _microORM.FieldIterator(dataset.Fields);
+            List<string> fields = ((IEnumerable<string>)_microORM.FieldIterator(dataset.Fields)).ToList();
             var datasetData = new Dictionary<string, object?>
             {
                 { "name", dataset.Name },
@@ -126,8 +137,7 @@ public class SqlAccountAppHelper
         }
         result.Add("datasets", datasetList);
         return result;
-
-        throw new NotImplementedException();
+        });
     }
     public async Task<IDictionary<string, object>> Update()
     {
@@ -189,8 +199,11 @@ public class SqlAccountAppHelper
     }
     public string GetVersion()
     {
+        return _microORM.Read<string>(() =>
+        {
         dynamic app = _factory.GetInstance();
         return app.Version;
+        });
     }
     public async Task<IDictionary<string, object>> GetReleaseInfo()
     {
@@ -224,6 +237,8 @@ public class SqlAccountAppHelper
     }
     public SqlAccountAppInfo GetAppInfo()
     {
+        return _microORM.Read<SqlAccountAppInfo>(() =>
+        {
         dynamic app = _factory.GetInstance();
         var result = new SqlAccountAppInfo
         {
@@ -233,5 +248,6 @@ public class SqlAccountAppHelper
             Version = app.Version.ToString()
         };
         return result;
+        });
     }
 }

@@ -23,7 +23,8 @@ public class SqlAccountBizObjectHelper
         int limit = 100)
     {
         // TODO: (later) add cursor-based query
-        var results = _microORM.Query(sql, offset, limit);
+        // Only a statement that starts with SELECT or WITH is retried after a lost session.
+        var results = _microORM.Read(() => _microORM.Query(sql, offset, limit), retry: SqlAccountORM.IsReadOnlySql(sql));
         return results;
     }
 
@@ -69,6 +70,8 @@ public class SqlAccountBizObjectHelper
         string entityType,
         IDictionary<string, object?> data)
     {
+        return _microORM.Write<IDictionary<string, object>>(progress =>
+        {
         using (var bizObj = _microORM.FindBizObject(entityType))
         {
             var mainDataset = bizObj.FindMainDataset();
@@ -103,6 +106,7 @@ public class SqlAccountBizObjectHelper
             //         AddChildrenDataset(bizObj, cdsItem.EntityType, cdsItem.Data);
             //     }
             // }
+            progress.BeforeSave();
             bizObj.Save();
 
             // IDictionary<string, object> results = new Dictionary<string, object>();
@@ -125,6 +129,7 @@ public class SqlAccountBizObjectHelper
             //     return new JObject { { "DOCNO", lMainDataSet.FindField("DOCNO").value.ToString() } };
             // return new JObject { { "CODE", lMainDataSet.FindField("CODE").value.ToString() } };
         }
+        });
     }
 
     private void AddChildrenDataset(SqlAccountBizObject bizObject, string datasetName, IEnumerable<IDictionary<string, object?>>? cdsData)
@@ -161,6 +166,12 @@ public class SqlAccountBizObjectHelper
     }
 
     public IDictionary<string, object> Transfer(string fromEntityType, string toEntityType, string docNo)
+    {
+        return _microORM.Write(progress => TransferUnit(fromEntityType, toEntityType, docNo, progress));
+    }
+
+    // One unit: the reads inside it never reset or retry the session.
+    private IDictionary<string, object> TransferUnit(string fromEntityType, string toEntityType, string docNo, SqlAccountWriteProgress progress)
     {
         // TODO: what if the entity does not have the DOCNO, but CODE instead?
         // Transfer able object have cds that have DOCNO DOCKEY & FROMDOCKEY fields at least
@@ -261,6 +272,7 @@ public class SqlAccountBizObjectHelper
                 }
             }
 
+            progress.BeforeSave();
             IvBizObj.Save();
 
             IDictionary<string, object> results = new Dictionary<string, object>();
@@ -277,6 +289,11 @@ public class SqlAccountBizObjectHelper
     }
 
     public IDictionary<string, object> Update(string entityType, string mainKey, string fieldKey, string fieldValue, IDictionary<string, object?> data)
+    {
+        return _microORM.Write(progress => UpdateUnit(entityType, mainKey, fieldKey, fieldValue, data, progress));
+    }
+
+    private IDictionary<string, object> UpdateUnit(string entityType, string mainKey, string fieldKey, string fieldValue, IDictionary<string, object?> data, SqlAccountWriteProgress progress)
     {
         using (var bizObj = _microORM.FindBizObject(entityType))
         {
@@ -308,6 +325,7 @@ public class SqlAccountBizObjectHelper
                     }
 
                 }
+                progress.BeforeSave();
                 bizObj.Save();
             }
             var result = new Dictionary<string, object>();

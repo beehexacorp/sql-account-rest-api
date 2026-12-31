@@ -26,6 +26,17 @@ public class SqlAccountCustomerHelper
         string paymentMethod,
         string project)
     {
+        return _microORM.Write(progress => AddPaymentUnit(bankCharge, documentNo, paymentMethod, project, progress));
+    }
+
+    // One unit: the invoice read inside it never resets or retries the session.
+    private IDictionary<string, object> AddPaymentUnit(
+        string bankCharge,
+        string documentNo,
+        string paymentMethod,
+        string project,
+        SqlAccountWriteProgress progress)
+    {
         var customerInvoice = _microORM.QueryFirstOrDefault(
             "SELECT CODE, FROMDOCTYPE, DOCAMT FROM AR_IV WHERE DOCNO='" + documentNo + "'");
 
@@ -57,6 +68,7 @@ public class SqlAccountCustomerHelper
                 knockOfCds.Post();
             }
 
+            progress.BeforeSave();
             paymentBizObject.Save();
 
             var results = new Dictionary<string, object>();
