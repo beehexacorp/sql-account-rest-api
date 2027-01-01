@@ -91,7 +91,8 @@ Sai mật khẩu: dừng tự đăng nhập tới khi có người đăng nhập
 
 | Thành phần | Việc | Ở đâu |
 |---|---|---|
-| API chạy dạng Windows service | Tự bật lại sau 1 phút, bằng `sc.exe failure` | repo `sql-account-cli` |
+| API chạy bằng Scheduled Task (cách đang dùng) | Thêm trigger lặp 2 phút với `IgnoreNew`; `RestartCount` của task không bật lại chương trình đã chạy rồi chết (thử 2027-01-01) | cấu hình task trên máy, người quản trị tự làm |
+| API chạy dạng Windows service | Tự bật lại sau 1 phút, bằng `sc.exe failure` | cấu hình service; repo `sql-account-cli` không còn dùng (chủ máy, 2027-01-01) |
 | API chạy tay hoặc WindowsStartup | Không tự bật lại được; tài liệu khuyên chuyển sang service hoặc IIS | tài liệu |
 | Firebird server | Đặt tự bật lại trong Windows Services | tài liệu, người quản trị tự làm |
 
