@@ -26,12 +26,38 @@ namespace SqlAccountRestAPI.Middleware
             await LogResponse(context);
         }
 
+        // The login request carries the SQL Account password: its body and query are never read or logged.
+        private const string NotLogged = "[not logged]";
+
+        /// <summary>
+        /// /api/app/login, any case, with or without a trailing slash, also below a PathBase (or a base the app does
+        /// not know about, so the full path is checked).
+        /// </summary>
+        internal static bool IsLoginPath(HttpRequest request)
+        {
+            var path = (request.PathBase + request.Path).Value?.TrimEnd('/') ?? "";
+            const string login = "/api/app/login";
+            return path.EndsWith(login, StringComparison.OrdinalIgnoreCase);
+        }
+
         private async Task LogRequest(HttpContext context)
         {
+            var request = context.Request;
+            if (IsLoginPath(request))
+            {
+                var loginMessage = new StringBuilder();
+                loginMessage.AppendLine("HTTP Request Information:");
+                loginMessage.AppendLine($"Method: {request.Method}");
+                loginMessage.AppendLine($"Path: {request.Path}");
+                loginMessage.AppendLine($"Query: {NotLogged}");
+                loginMessage.AppendLine($"Body: {NotLogged}");
+                Log.Information(loginMessage.ToString());
+                return;
+            }
+
             // Allow the request body to be read multiple times
             context.Request.EnableBuffering();
 
-            var request = context.Request;
             var requestBody = "";
 
             if (request.ContentLength > 0)

@@ -83,6 +83,7 @@ Sai mật khẩu: dừng tự đăng nhập tới khi có người đăng nhập
 - Giữ HTTP 400 và các trường hiện có. Thêm trường `errorCode`.
 - Mỗi lần nối lại ghi một dòng log: mã lý do, mức, kết quả, thời gian. Không ghi mật khẩu hay SQL.
 - Có công tắc `Recovery:Enabled` trong `appsettings.json` để tắt nhanh.
+- Nội dung và query của `POST /api/app/login` không bao giờ được ghi vào log (chủ máy duyệt 2027-01-01, sau khi bài thử Windows cho thấy log có mật khẩu). Áp dụng cả khi tắt tự phục hồi. Log cũ không bị sửa.
 
 ### 4.7 Khi cả tiến trình chết
 
