@@ -44,7 +44,7 @@ public class LeftoverSweepTests : IDisposable
         for (var i = 0; i < 300 && !task.IsCompleted; i++)
         {
             _clock.Advance(TimeSpan.FromSeconds(1));
-            SpinWait.SpinUntil(() => task.IsCompleted, 20);
+            SpinWait.SpinUntil(() => task.IsCompleted, 50);
         }
         Assert.True(task.IsCompleted, "the call did not finish in bounded time");
         return task.Result;
@@ -55,7 +55,8 @@ public class LeftoverSweepTests : IDisposable
     {
         var process = _host.ProcessOf(appId)!;
         process.Window = true;
-        _world.Fault = (app, op, _) => app == appId && op == "NewDataSet" ? FakeWorld.Lost() : null;
+        _host.HangVerify = true;                          // lost without proof (W4): the window rule applies
+        _world.Fault = (app, op, _) => app == appId && op == "NewDataSet" ? Catastrophic() : null;
         Assert.Null(Advancing(Warm));
         _world.Fault = (_, _, _) => null;
         return process;
@@ -87,7 +88,7 @@ public class LeftoverSweepTests : IDisposable
         Assert.Contains($"{first.Pid}:{first.Start!.Value.Ticks}", _host.Store.Owned);
 
         first.Window = false;
-        _world.Fault = (app, op, _) => app == 2 && op == "NewDataSet" ? FakeWorld.Lost() : null;
+        _world.Fault = (app, op, _) => app == 2 && op == "NewDataSet" ? Catastrophic() : null;
         Assert.Null(Advancing(Warm));                     // the next reset tries the leftovers again
         Assert.Contains(first.Pid, _host.Ended);
     }
@@ -134,7 +135,8 @@ public class LeftoverSweepTests : IDisposable
         var first = _host.ProcessOf(1)!;
         first.Window = true;
         _host.Spawn = SpawnMode.Attach;                   // the new app attaches to the old process
-        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? FakeWorld.Lost() : null;
+        _host.HangVerify = true;                          // lost without proof (W4): the window rule applies
+        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? Catastrophic() : null;
         Assert.Null(Advancing(Warm));
         Assert.Same(first, _host.ProcessOf(2));
         Assert.Equal(2, _host.Logins);                    // started by us: Login allowed
@@ -203,6 +205,156 @@ public class LeftoverSweepTests : IDisposable
         Assert.Single(_host.Ended);                       // the abandoned attempt's own process was ended
         Assert.Equal(other, _host.Store.Owned);
         _host.Gate.Set();
+    }
+
+    // ---- W4: a process we started, with its window, whose own session proved the connection lost ----
+
+    private static Exception Network() => new Exception("Unable to complete network request to host \"localhost\".");
+
+    /// <summary>The API crashes; a new API (another PID) starts with the same record and host.</summary>
+    private void RestartApi()
+    {
+        var writer = _host.ApiProcess;
+        _host.ApiProcess = (writer.Pid + 1, writer.StartTimeUtc.AddMinutes(1));
+        (_factory, _orm) = New();
+    }
+
+    [Fact]
+    public void CrashCase_AttachedDeadProcessWithWindow_IsEnded_AndTheReadRecovers()
+    {
+        Warm();
+        var first = _host.ProcessOf(1)!;
+        first.Window = true;                              // the API's SQLACC shows its main window
+        RestartApi();
+        _host.Spawn = SpawnMode.Attach;                   // COM attaches to the old process
+        Assert.Null(Advancing(Warm));
+        Assert.Same(first, _host.ProcessOf(2));
+        Assert.Empty(_host.Ended);                        // no proof yet: the window protects it
+
+        _host.Spawn = SpawnMode.NewOwn;
+        _world.Fault = (app, op, _) => app == 2 && op == "NewDataSet" ? FakeWorld.Lost() : null;
+        Assert.Null(Advancing(Warm));                     // lost, proof, old process ended, retried on app 3
+        Assert.Contains(first.Pid, _host.Ended);
+        Assert.Equal(3, _world.LastAppId);
+        Assert.NotSame(first, _host.ProcessOf(3));
+    }
+
+    [Fact]
+    public void RestartWithADeadLeftover_IsEndedAtTheNextAllowedAttempt()
+    {
+        Warm();
+        var first = _host.ProcessOf(1)!;
+        first.Window = true;
+        RestartApi();
+        _host.Spawn = SpawnMode.Attach;
+        _host.Identity = id => id == 2 ? throw FakeWorld.Lost() : "company-a";   // its connection is already dead
+        Assert.Equal(SqlAccountErrorCodes.DbConnectionLost, Code(Advancing(Warm)));
+        Assert.Empty(_host.Ended);                        // same call: no second attempt inside one reset
+
+        _host.Spawn = SpawnMode.NewOwn;
+        _clock.Advance(TimeSpan.FromMinutes(2));          // past the backoff
+        Assert.Null(Advancing(Warm));
+        Assert.Contains(first.Pid, _host.Ended);
+        Assert.Equal(3, _world.LastAppId);
+    }
+
+    [Fact]
+    public void WindowAndCheckTimeoutOnly_IsNotEnded()
+    {
+        Warm();
+        var first = _host.ProcessOf(1)!;
+        first.Window = true;
+        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? Catastrophic() : null;
+        _host.HangVerify = true;                          // the check read does not answer: lost, but no proof
+        Assert.Null(Advancing(Warm));
+        Assert.DoesNotContain(first.Pid, _host.Ended);
+        Assert.True(first.Alive);
+        _host.Gate.Set();
+    }
+
+    [Fact]
+    public void WindowAndLostComLink_IsNotEnded()
+    {
+        Warm();
+        var first = _host.ProcessOf(1)!;
+        first.Window = true;
+        var disconnected = new COMException("The object invoked has disconnected from its clients.", unchecked((int)0x80010108));
+        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? disconnected : null;
+        Assert.Null(Advancing(Warm));                     // lost as today: recovered on a new app
+        Assert.Equal(2, _world.LastAppId);
+        Assert.DoesNotContain(first.Pid, _host.Ended);    // a lost COM link is no proof: the window protects it
+        Assert.True(first.Alive);
+    }
+
+    [Fact]
+    public void WindowAndLoggedOut_IsNotEnded()
+    {
+        _host.RealLoginState = true;
+        Warm();
+        var first = _host.ProcessOf(1)!;
+        first.Window = true;
+        lock (_host.Apps) _host.Apps.Single(a => a.Id == 1).Logout();   // a person logged out in that window
+        Assert.Null(Advancing(Warm));
+        Assert.DoesNotContain(first.Pid, _host.Ended);
+        Assert.True(first.Alive);
+    }
+
+    [Fact]
+    public void PersonsProcessWithALostConnection_IsNeverEnded_AndIsInUse()
+    {
+        var person = _host.AddProcess(window: true);
+        _host.Spawn = SpawnMode.Attach;
+        Warm();                                           // not ours: used without Login
+        _world.Fault = (app, op, _) => op == "NewDataSet" ? FakeWorld.Lost() : null;
+        _host.Identity = id => id == 1 ? "company-a" : throw FakeWorld.Lost();
+        Assert.Equal(SqlAccountErrorCodes.SqlAccountInUse, Code(Advancing(Warm)));
+        _clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.Equal(SqlAccountErrorCodes.SqlAccountInUse, Code(Advancing(Warm)));
+        Assert.Empty(_host.Ended);
+        Assert.True(person.Alive);
+        Assert.Equal(0, _host.Logins);
+    }
+
+    [Fact]
+    public void Proof_IsNotCarriedOverToAReusedPid()
+    {
+        Warm();
+        var first = _host.ProcessOf(1)!;
+        FakeProcess? reused = null;
+        _world.Fault = (app, op, _) =>
+        {
+            if (app != 1 || op != "NewDataSet") return null;
+            if (reused == null)
+            {
+                first.Alive = false;                      // it exits; another program gets its PID, with a window
+                reused = _host.AddProcess(window: true);
+                reused.Pid = first.Pid;
+            }
+            return FakeWorld.Lost();
+        };
+        Assert.Null(Advancing(Warm));
+        Assert.Empty(_host.Ended);
+        Assert.True(reused!.Alive);
+    }
+
+    [Fact]
+    public void FirebirdDown_FailedAttemptsDoNotPileUp()
+    {
+        Warm();
+        _host.Spawn = SpawnMode.Window;                   // each new SQLACC shows its window and lingers
+        _host.LoginFault = () => Network();
+        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? FakeWorld.Lost() : null;
+        int Alive() { lock (_host.Processes) return _host.Processes.Count(p => p.Alive); }
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            Assert.Equal(SqlAccountErrorCodes.DbConnectionLost, Code(Advancing(Warm)));
+            Assert.True(Alive() <= 2, $"{Alive()} SQLACC processes after attempt {attempt + 1}");
+            _clock.Advance(TimeSpan.FromMinutes(2));
+        }
+        _host.LoginFault = () => null;                    // Firebird is back
+        Assert.Null(Advancing(Warm));
+        Assert.Equal(1, Alive());
+        Assert.Equal(0, _world.SaveCount);
     }
 
     // ---- W3: explicit login with a remembered company password ----

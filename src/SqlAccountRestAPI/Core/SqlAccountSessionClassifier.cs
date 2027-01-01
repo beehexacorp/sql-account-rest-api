@@ -31,10 +31,16 @@ public static class SqlAccountSessionClassifier
 
     public static bool IsSessionLost(Exception? exception)
     {
-        return Flatten(exception).Any(e =>
-            (e is COMException && LostComHResults.Contains(e.HResult)) ||
-            LostConnectionTexts.Any(t => e.Message.Contains(t, StringComparison.OrdinalIgnoreCase)));
+        return IsDatabaseConnectionLost(exception) ||
+            Flatten(exception).Any(e => e is COMException && LostComHResults.Contains(e.HResult));
     }
+
+    /// <summary>
+    /// Only the lost-connection texts: the database connection itself is gone. The COM codes above say the COM link
+    /// is gone, which is a lost session but not this proof (spec 4.2, window exception).
+    /// </summary>
+    public static bool IsDatabaseConnectionLost(Exception? exception) =>
+        Flatten(exception).Any(e => LostConnectionTexts.Any(t => e.Message.Contains(t, StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>
     /// E_UNEXPECTED (0x8000FFFF) anywhere in the chain. Not a lost session by itself ("Catastrophic failure" was seen

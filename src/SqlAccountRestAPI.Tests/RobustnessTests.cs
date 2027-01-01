@@ -271,7 +271,8 @@ public class RobustnessTests : IDisposable
     {
         _host.Spawn = SpawnMode.Window;                   // not a process the API may end: the release stays hung
         Warm();
-        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? FakeWorld.Lost() : null;
+        _host.HangVerify = true;                          // lost without proof (W4), so the window still protects it
+        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? FakeWorld.Catastrophic() : null;
         _host.HangRelease = true;
         var read = Start(Warm);
         AdvanceUntil(read, TimeSpan.FromSeconds(5));

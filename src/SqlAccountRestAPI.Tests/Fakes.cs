@@ -30,6 +30,8 @@ public class FakeWorld
     }
 
     public static Exception Lost() => new Exception("Error writing data to the connection.");
+    /// <summary>A bare E_UNEXPECTED; with FakeHost.HangVerify its check read times out: lost, but no proof (W4).</summary>
+    public static Exception Catastrophic() => new System.Runtime.InteropServices.COMException("Catastrophic failure", unchecked((int)0x8000FFFF));
 }
 
 public class FakeField

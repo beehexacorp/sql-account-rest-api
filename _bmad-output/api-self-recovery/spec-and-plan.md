@@ -55,6 +55,8 @@ Sai SQL, thiếu trường, sai mật khẩu, hết license: không nối lại.
 
 Không gọi `Logout()` khi nối lại, vì chưa biết nó ảnh hưởng thế nào tới SQL Account đang mở.
 
+**Ngoại lệ về cửa sổ (chủ máy duyệt 2027-01-01).** SQLACC do API làm bật lên (đúng PID và giờ bắt đầu đã ghi, cùng session) được tắt dù còn cửa sổ, khi và chỉ khi chính phiên của nó đã trả lỗi chứng minh kết nối database đã mất. Hết giờ chờ, treo, đăng xuất hay đổi công ty không phải bằng chứng đó; khi ấy quy tắc cửa sổ giữ nguyên. SQL Account do người dùng mở không bao giờ bị tắt. Rủi ro đã chấp nhận: người nhập dở trong cửa sổ đó mất phần chưa lưu.
+
 ### 4.3 Đọc và ghi
 
 | Thao tác | Khi mất phiên | Trả về cho bên gọi |

@@ -27,6 +27,14 @@ public class ProcessOwnershipTests : IDisposable
     private static string Code(Exception? e) => Assert.IsType<SqlAccountRecoveryException>(e).ErrorCode;
 
     /// <summary>App 1 loses its connection; the next read runs the reset while the clock moves on.</summary>
+    /// <summary>Lost without proof (check read times out): the window rule applies as before W4.</summary>
+    private Exception? LoseWithoutProofAndRead()
+    {
+        _host.HangVerify = true;
+        _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? FakeWorld.Catastrophic() : null;
+        return ReadAdvancing();
+    }
+
     private Exception? LoseAndRead()
     {
         _world.Fault = (app, op, _) => app == 1 && op == "NewDataSet" ? FakeWorld.Lost() : null;
@@ -39,7 +47,7 @@ public class ProcessOwnershipTests : IDisposable
         for (var i = 0; i < 300 && !read.IsCompleted; i++)
         {
             _clock.Advance(TimeSpan.FromSeconds(1));
-            SpinWait.SpinUntil(() => read.IsCompleted, 20);
+            SpinWait.SpinUntil(() => read.IsCompleted, 50);
         }
         Assert.True(read.IsCompleted, "the reset did not finish in bounded time");
         return read.Result;
@@ -89,7 +97,7 @@ public class ProcessOwnershipTests : IDisposable
         Warm();
         var first = _host.ProcessOf(1)!;
         first.Window = true;                              // a person may use it now
-        Assert.Null(LoseAndRead());
+        Assert.Null(LoseWithoutProofAndRead());
         Assert.Empty(_host.Ended);
         Assert.True(first.Alive);
     }
@@ -159,7 +167,7 @@ public class ProcessOwnershipTests : IDisposable
         for (var i = 0; i < 300 && !read.IsCompleted; i++)
         {
             _clock.Advance(TimeSpan.FromSeconds(1));
-            SpinWait.SpinUntil(() => read.IsCompleted, 20);
+            SpinWait.SpinUntil(() => read.IsCompleted, 50);
         }
         Assert.Null(read.Result);
         Assert.Equal(new[] { first.Pid }, _host.Ended);
@@ -292,7 +300,7 @@ public class ProcessOwnershipTests : IDisposable
         Warm();
         var first = _host.ProcessOf(1)!;
         first.Window = true;
-        Assert.Null(LoseAndRead());
+        Assert.Null(LoseWithoutProofAndRead());
         Assert.Equal(ended, _host.Ended.Contains(first.Pid));
         Assert.Equal(!ended, first.Alive);
     }

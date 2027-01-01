@@ -112,6 +112,9 @@ public class SqlAccountFactory : IDisposable
     private Task? _sweep;
     // True while the sweep ends a leftover; a reset or login waits for it (bounded) before it creates an app.
     private bool _sweepEnding;
+    // Processes we started whose own session failed with a proven lost connection (W4, spec 4.2 window exception):
+    // their window no longer protects them. Memory only, keyed on exact PID and start time.
+    private readonly HashSet<(int Pid, DateTime Start)> _deadConnection = new();
 
     public SqlAccountFactory(
         SqlAccountRecoveryOptions? options = null,
@@ -166,9 +169,10 @@ public class SqlAccountFactory : IDisposable
                 Confirm(generation);
                 return result;
             }
-            catch (Exception e) when (IsLost(e))
+            catch (Exception e) when (IsLost(e, out var proven))
             {
                 lost = e;
+                if (proven) ProveDeadConnection(_appProcess);
             }
             finally
             {
@@ -201,9 +205,10 @@ public class SqlAccountFactory : IDisposable
             Confirm(generation);
             return result;
         }
-        catch (Exception e) when (IsLost(e))
+        catch (Exception e) when (IsLost(e, out var proven))
         {
             lost = e;
+            if (proven) ProveDeadConnection(_appProcess);
         }
         finally
         {
@@ -562,10 +567,11 @@ public class SqlAccountFactory : IDisposable
         bool allowUnreadableIdentity, bool automatic, IReadOnlyList<SqlAccountProcessInfo>? before, DateTime callStart, int attempt)
     {
         object app = _host.CreateApp();
+        SqlAccountProcessInfo? owned = null;
         try
         {
             var after = before == null ? null : SnapshotWithRetry();
-            var owned = FindStarted(before, after, callStart) ?? TakeAttachedLeftover(before, after);
+            owned = FindStarted(before, after, callStart) ?? TakeAttachedLeftover(before, after);
             if (owned != null)
                 lock (_sync)
                     if (attempt == _attempt) { _appProcess = owned; PersistOwned(); }
@@ -603,8 +609,10 @@ public class SqlAccountFactory : IDisposable
                 return (app, null, owned);
             }
         }
-        catch
+        catch (Exception e)
         {
+            // Login or identity read in a process we started failed as a lost connection: proof for that process.
+            if (SqlAccountSessionClassifier.IsDatabaseConnectionLost(e)) ProveDeadConnection(owned);
             try { _host.Release(app); } catch { }
             throw;
         }
@@ -805,6 +813,7 @@ public class SqlAccountFactory : IDisposable
             var removed = false;
             if (_appProcess != null && Exact(_appProcess, process)) { _appProcess = null; removed = true; }
             if (_leftovers.RemoveAll(p => Exact(p, process)) > 0) removed = true;
+            if (process.StartTimeUtc is { } start) _deadConnection.Remove((process.Pid, start));
             if (removed) PersistOwned();    // nothing of ours changed: leave the record (maybe another API's) alone
         }
     }
@@ -981,6 +990,7 @@ public class SqlAccountFactory : IDisposable
     /// </summary>
     private bool TryEndOwned(SqlAccountProcessInfo owned, string reason)
     {
+        if (IsProvenDead(owned)) reason = "DEAD_CONNECTION";
         var result = CheckEndable(owned);
         if (result == null)
         {
@@ -1006,7 +1016,8 @@ public class SqlAccountFactory : IDisposable
         try { session = _host.CurrentSessionId; } catch { return "unreadable"; }
         if (current.SessionId != session) return "other_session";
         // In session 0 (API as a service) nobody can see a window, so it does not protect the process.
-        return current.HasWindow && session != 0 ? "has_window" : null;
+        // Nor does it protect a process we started whose own session proved the connection lost (W4).
+        return current.HasWindow && session != 0 && !IsProvenDead(owned) ? "has_window" : null;
     }
 
     // Retries the list after CreateApp for about a second (real time), so one failed read does not lose ownership.
@@ -1083,10 +1094,17 @@ public class SqlAccountFactory : IDisposable
     /// Inside the gate (exception filter of Read and Write). A lost-session error counts as lost. A bare
     /// COMException 0x8000FFFF gets one small check read on the same app, off-thread, within ProbeLimit: it fails as
     /// lost or does not answer = lost; it works or fails otherwise = not lost, and the original error goes out as today.
+    /// proven (W4): the error itself, or the check read, carries a lost-connection text. A lost COM link or a check
+    /// that timed out counts as lost but is no proof.
     /// </summary>
-    private bool IsLost(Exception e)
+    private bool IsLost(Exception e, out bool proven)
     {
-        if (SqlAccountSessionClassifier.IsSessionLost(e)) return true;
+        proven = false;
+        if (SqlAccountSessionClassifier.IsSessionLost(e))
+        {
+            proven = SqlAccountSessionClassifier.IsDatabaseConnectionLost(e);
+            return true;
+        }
         if (!SqlAccountSessionClassifier.HasGenericComFailure(e)) return false;
         var app = (object?)_app;
         if (app == null) return false;
@@ -1096,7 +1114,22 @@ public class SqlAccountFactory : IDisposable
             check.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             return true;
         }
-        return check.IsFaulted && SqlAccountSessionClassifier.IsSessionLost(check.Exception);
+        var checkLost = check.IsFaulted && SqlAccountSessionClassifier.IsSessionLost(check.Exception);
+        proven = checkLost && SqlAccountSessionClassifier.IsDatabaseConnectionLost(check.Exception);
+        return checkLost;
+    }
+
+    /// <summary>Records proof for a process we started (null: not ours, nothing recorded).</summary>
+    private void ProveDeadConnection(SqlAccountProcessInfo? process)
+    {
+        if (process?.StartTimeUtc is not { } start) return;
+        lock (_sync) _deadConnection.Add((process.Pid, start));
+    }
+
+    private bool IsProvenDead(SqlAccountProcessInfo process)
+    {
+        if (process.StartTimeUtc is not { } start) return false;
+        lock (_sync) return _deadConnection.Contains((process.Pid, start));
     }
 
     /// <summary>Call inside lock(_sync).</summary>
