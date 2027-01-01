@@ -23,6 +23,7 @@ public interface ISqlAccountComHost
     /// <summary>A small read without identity, used on first start when the identity cannot be read.</summary>
     void VerifyConnection(dynamic app);
     void Login(dynamic app, string username, string password);
+    void Logout(dynamic app);
     /// <summary>
     /// The identity of the open database (a file path): proves the database answers and which company is open.
     /// Kept in memory only; never log or return it.
@@ -101,6 +102,7 @@ public class SqlAccountComHost : ISqlAccountComHost
     }
 
     public void Login(dynamic app, string username, string password) => app.Login(username, password);
+    public void Logout(dynamic app) => app.Logout();
 
     // The only place of this query; whether SQL Account permits MON$ tables is checked in story 1.1.
     public const string DatabaseIdentitySql = "SELECT MON$DATABASE_NAME FROM MON$DATABASE";

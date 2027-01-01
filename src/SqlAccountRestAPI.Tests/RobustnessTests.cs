@@ -80,9 +80,8 @@ public class RobustnessTests : IDisposable
     public void ExplicitLogin_DeadCom_DropsOldWithoutLogout()
     {
         Warm();
-        _host.ProbeResult = SqlAccountProbeResult.Failed;
+        _host.DeadApps = id => id == 1;                  // only the old app's COM server is gone
         Login();
-        _host.ProbeResult = SqlAccountProbeResult.Ok;
         Assert.Equal(0, App(1).LogoutCalls);
         Warm();
         Assert.Equal(2, _world.LastAppId);

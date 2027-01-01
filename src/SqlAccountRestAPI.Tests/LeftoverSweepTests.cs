@@ -205,6 +205,52 @@ public class LeftoverSweepTests : IDisposable
         _host.Gate.Set();
     }
 
+    // ---- W3: explicit login with a remembered company password ----
+
+    [Fact]
+    public void RememberedLogin_WrongUser_FailsAndStoresNothing()
+    {
+        _host.RealLoginState = true;
+        _host.Remembered = true;
+        var helper = new SqlAccountLoginHelper(_factory);
+        var saved = File.Exists(Path.Combine(SqlAccountLoginHelper.CredentialsFolder, "credentials.enc"));
+        var error = Advancing(() => helper.Login("made-up", "nope"));
+        Assert.IsType<InvalidOperationException>(error);
+        Assert.Contains("Invalid user name or password", error!.Message);
+        Assert.Equal(1, _host.Logouts);
+        Assert.Equal(saved, File.Exists(Path.Combine(SqlAccountLoginHelper.CredentialsFolder, "credentials.enc")));
+        Assert.Null(_host.Store.Content);                // no identity baseline either
+    }
+
+    [Fact]
+    public void RememberedLogin_RightUser_Works()
+    {
+        _host.RealLoginState = true;
+        _host.Remembered = true;
+        Assert.Null(Advancing(() => _orm.Login("user", "secret")));
+        Assert.Equal(1, _host.Logouts);
+        Warm();
+    }
+
+    [Fact]
+    public void NotRemembered_NoLogout()
+    {
+        _host.RealLoginState = true;
+        Assert.NotNull(Advancing(() => _orm.Login("made-up", "nope")));   // checked by SQL Account itself
+        Assert.Null(Advancing(() => _orm.Login("user", "secret")));
+        Assert.Equal(0, _host.Logouts);
+    }
+
+    [Fact]
+    public void ProcessNotOurs_NoLogout()
+    {
+        _host.RealLoginState = true;
+        _host.Remembered = true;
+        _host.Spawn = SpawnMode.Several;                 // two new processes: not started by us
+        Assert.Null(Advancing(() => _orm.Login("user", "secret")));
+        Assert.Equal(0, _host.Logouts);
+    }
+
     // ---- W2: bare 0x8000FFFF gets one check read ----
 
     [Fact]

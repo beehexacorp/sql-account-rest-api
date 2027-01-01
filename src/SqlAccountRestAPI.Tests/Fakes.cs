@@ -151,6 +151,8 @@ public class FakeApp
     public bool IsLogin { get; private set; }
     public void Login(string user, string password) { IsLogin = true; }
     public void Logout() { LogoutCalls++; IsLogin = false; }
+    /// <summary>SQL Account remembered the company password: the new object is already logged in.</summary>
+    public void Remember() => IsLogin = true;
     public FakeDbManager DBManager => new(_world, Id);
     public FakeBizObjects BizObjects => new(_world, Id);
     public string Version => "1.0";
@@ -228,14 +230,32 @@ public class FakeHost : ISqlAccountComHost
         var id = Interlocked.Increment(ref Creates);
         _world.Log.Enqueue($"create{id}");
         var app = new FakeApp(_world, id);
+        if (Remembered) app.Remember();
         lock (Apps) Apps.Add(app);
         SpawnFor(id);
         if (HangCreate) Gate.Wait();
         return app;
     }
+    /// <summary>IsLogin answers the app's real state; Login checks the user unless already logged in (as SQL Account does).</summary>
+    public bool RealLoginState { get; set; }
+    /// <summary>New apps start logged in (a remembered company password).</summary>
+    public bool Remembered { get; set; }
+    public Func<string, string, bool> Accepts { get; set; } = (user, password) => user == "user" && password == "secret";
+    public int Logouts;
+    /// <summary>Apps whose COM server is gone: IsLogin throws for them only.</summary>
+    public Func<int, bool> DeadApps { get; set; } = _ => false;
+    public Exception? LogoutFault { get; set; }
+    public void Logout(dynamic app)
+    {
+        Interlocked.Increment(ref Logouts);
+        if (LogoutFault != null) throw LogoutFault;
+        app.Logout();
+    }
     public bool IsLogin(dynamic app)
     {
         Interlocked.Increment(ref IsLoginCalls);
+        if (DeadApps((int)app.Id)) throw new InvalidOperationException("RPC server is unavailable");
+        if (RealLoginState && ProbeResult == SqlAccountProbeResult.Ok) return ((FakeApp)app).IsLogin;
         return ProbeResult switch
         {
             SqlAccountProbeResult.Ok => true,
@@ -261,6 +281,8 @@ public class FakeHost : ISqlAccountComHost
         if (HangLogin) Gate.Wait();
         var fault = LoginFault();
         if (fault != null) throw fault;
+        if (RealLoginState && !((FakeApp)app).IsLogin && !Accepts(username, password))
+            throw new Exception("Invalid user name or password");
         app.Login(username, password);
     }
     public string ReadDatabaseIdentity(dynamic app) { Interlocked.Increment(ref IdentityReads); return Identity((int)app.Id); }

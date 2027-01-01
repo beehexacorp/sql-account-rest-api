@@ -264,7 +264,7 @@ public class SqlAccountFactory : IDisposable
             }
 
             if (logoutFirst)
-                RunComBounded(() => { try { ((dynamic)old!).Logout(); } catch { } return true; });
+                RunComBounded(() => { try { _host.Logout(old!); } catch { } return true; });
             CloseLeftover(old, "EXPLICIT_LOGIN");
 
             WaitForSweepEnd();
@@ -576,7 +576,23 @@ public class SqlAccountFactory : IDisposable
                 try { return (app, HashIdentity(_host.ReadDatabaseIdentity(app)), null); }
                 catch (Exception e) { throw new InUseException(e); }
             }
+            // Explicit login in a process we started: with a remembered company password SQL Account is already
+            // logged in and accepts any Login without checking it. Log out first so the given login is really
+            // checked, and require IsLogin afterwards. Not in the automatic reset: there the stored login may only
+            // work today thanks to the remembered password, and recovery must not start failing because of W3.
+            var checkLogin = !automatic && owned != null;
+            if (checkLogin && _host.IsLogin(app))
+            {
+                try { _host.Logout(app); }
+                catch (Exception e) when (!SqlAccountSessionClassifier.IsSessionLost(e))
+                {
+                    throw new InvalidOperationException(
+                        "SQL Account was already logged in and could not be logged out, so the login could not be checked. Nothing was stored.", e);
+                }
+            }
             _host.Login(app, username, password);
+            if (checkLogin && !_host.IsLogin(app))
+                throw new InvalidOperationException("SQL Account did not accept the user name or password. Nothing was stored.");
             try
             {
                 return (app, HashIdentity(_host.ReadDatabaseIdentity(app)), owned);
