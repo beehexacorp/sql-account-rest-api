@@ -244,7 +244,16 @@ public class FakeHost : ISqlAccountComHost
             _ => throw new InvalidOperationException("RPC server is unavailable"),
         };
     }
-    public void VerifyConnection(dynamic app) => Interlocked.Increment(ref Verifies);
+    /// <summary>The check read fails with this (null = it works); HangVerify blocks it on Gate.</summary>
+    public Func<Exception?> VerifyFault { get; set; } = () => null;
+    public bool HangVerify { get; set; }
+    public void VerifyConnection(dynamic app)
+    {
+        Interlocked.Increment(ref Verifies);
+        if (HangVerify) Gate.Wait();
+        var fault = VerifyFault();
+        if (fault != null) throw fault;
+    }
     public SqlAccountProbeResult Probe(dynamic app) { Interlocked.Increment(ref Probes); return ProbeResult; }
     public void Login(dynamic app, string username, string password)
     {
@@ -274,6 +283,8 @@ public class FakeHost : ISqlAccountComHost
     /// <summary>Release blocks until the app's process is ended (the hang seen on Windows).</summary>
     public bool ReleaseHangsUntilKilled { get; set; }
     public bool ProcessesUnreadable { get; set; }
+    /// <summary>Runs once, inside the next process listing (lets a test pause a caller there).</summary>
+    public Action? OnSnapshot;
     /// <summary>The process stays running after its app is released (a leftover).</summary>
     public bool KeepProcessOnRelease { get; set; }
     public ConcurrentQueue<int> Ended { get; } = new();
@@ -308,6 +319,7 @@ public class FakeHost : ISqlAccountComHost
     public IReadOnlyList<SqlAccountProcessInfo> GetSqlAccountProcesses()
     {
         Interlocked.Increment(ref ProcessCalls);
+        Interlocked.Exchange(ref OnSnapshot, null)?.Invoke();    // runs once
         if (ProcessesUnreadable) throw new InvalidOperationException("access denied");
         lock (Processes) return Processes.Where(p => p.Alive).Select(p => p.Info).ToList();
     }
@@ -358,5 +370,8 @@ public class FakeClock : IRecoveryClock
         Advance(by);
         Assert.True(SpinWait.SpinUntil(() => task.IsCompleted, 5000), "the task did not end after the clock moved");
     }
-    public void Sleep(TimeSpan duration) { lock (_sync) Sleeps.Add(duration); }
+    /// <summary>Runs on every Sleep (outside the lock); lets a test pace or change things between sweep rounds.</summary>
+    public Action<TimeSpan>? OnSleep { get; set; }
+    public int SleepCount(TimeSpan duration) { lock (_sync) return Sleeps.Count(s => s == duration); }
+    public void Sleep(TimeSpan duration) { lock (_sync) Sleeps.Add(duration); OnSleep?.Invoke(duration); }
 }

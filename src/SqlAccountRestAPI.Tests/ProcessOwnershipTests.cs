@@ -151,7 +151,7 @@ public class ProcessOwnershipTests : IDisposable
         _host.KeepProcessOnRelease = true;
         Warm();
         var first = _host.ProcessOf(1)!;
-        Assert.StartsWith($"{first.Pid}:{first.Start!.Value.Ticks}:", _host.Store.Owned);
+        Assert.Contains($"{first.Pid}:{first.Start!.Value.Ticks}", _host.Store.Owned);
 
         _orm = NewOrm();                                  // API restart: the old process is still running
         _world.Fault = (_, _, _) => null;
@@ -194,7 +194,7 @@ public class ProcessOwnershipTests : IDisposable
         Assert.NotNull(LoseAndRead());
         var second = _host.ProcessOf(2)!;
         Assert.True(second.Alive);
-        Assert.StartsWith($"{second.Pid}:{second.Start!.Value.Ticks}:", _host.Store.Owned);
+        Assert.Contains($"{second.Pid}:{second.Start!.Value.Ticks}", _host.Store.Owned);
         _host.LoginFault = () => null;
         _clock.Advance(TimeSpan.FromMinutes(2));          // past the backoff
         return second;

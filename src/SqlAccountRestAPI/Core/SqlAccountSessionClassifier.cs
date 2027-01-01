@@ -37,6 +37,13 @@ public static class SqlAccountSessionClassifier
     }
 
     /// <summary>
+    /// E_UNEXPECTED (0x8000FFFF) anywhere in the chain. Not a lost session by itself ("Catastrophic failure" was seen
+    /// on a dead connection on Windows, but the code is generic); the caller checks the session before deciding.
+    /// </summary>
+    public static bool HasGenericComFailure(Exception? exception) =>
+        Flatten(exception).Any(e => e is COMException && e.HResult == unchecked((int)0x8000FFFF));
+
+    /// <summary>
     /// Conservative: the exact SQL Account text for a wrong password is not known yet, so only a message
     /// that names the password as invalid, incorrect or wrong counts.
     /// </summary>

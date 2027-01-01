@@ -44,6 +44,11 @@ public class SqlAccountFactory : IDisposable
     public static readonly TimeSpan KillGrace = TimeSpan.FromSeconds(2);
     /// <summary>After the release has completed, how long an owned process gets to exit before it is ended.</summary>
     public static readonly TimeSpan ExitGrace = TimeSpan.FromSeconds(2);
+    /// <summary>The leftover sweep runs about once a second, at most SweepRounds times (2 minutes).</summary>
+    public static readonly TimeSpan SweepInterval = TimeSpan.FromSeconds(1);
+    public const int SweepRounds = 120;
+    /// <summary>Dispose: at most this long for the release, and again for the process to become endable.</summary>
+    public static readonly TimeSpan DisposeLimit = TimeSpan.FromSeconds(5);
     // Process start times and the clock come from different timers.
     private static readonly TimeSpan StartTolerance = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan WaitSlice = TimeSpan.FromMilliseconds(50);
@@ -101,6 +106,12 @@ public class SqlAccountFactory : IDisposable
     private SqlAccountProcessInfo? _appProcess;
     private bool _ownedLoaded;
     private int _attempt;
+    // SQLACC processes this API started that did not exit after their app was released (on Windows they stay at a
+    // "Closing SQL Account" dialog). Persisted with _appProcess; ended by the sweep once CheckEndable allows it.
+    private readonly List<SqlAccountProcessInfo> _leftovers = new();
+    private Task? _sweep;
+    // True while the sweep ends a leftover; a reset or login waits for it (bounded) before it creates an app.
+    private bool _sweepEnding;
 
     public SqlAccountFactory(
         SqlAccountRecoveryOptions? options = null,
@@ -155,7 +166,7 @@ public class SqlAccountFactory : IDisposable
                 Confirm(generation);
                 return result;
             }
-            catch (Exception e) when (SqlAccountSessionClassifier.IsSessionLost(e))
+            catch (Exception e) when (IsLost(e))
             {
                 lost = e;
             }
@@ -190,7 +201,7 @@ public class SqlAccountFactory : IDisposable
             Confirm(generation);
             return result;
         }
-        catch (Exception e) when (SqlAccountSessionClassifier.IsSessionLost(e))
+        catch (Exception e) when (IsLost(e))
         {
             lost = e;
         }
@@ -256,6 +267,7 @@ public class SqlAccountFactory : IDisposable
                 RunComBounded(() => { try { ((dynamic)old!).Logout(); } catch { } return true; });
             CloseLeftover(old, "EXPLICIT_LOGIN");
 
+            WaitForSweepEnd();
             var before = TrySnapshot();
             var callStart = _clock.UtcNow;
             int attempt;
@@ -451,6 +463,7 @@ public class SqlAccountFactory : IDisposable
             }
 
             (object app, string? identity, SqlAccountProcessInfo? started) created;
+            WaitForSweepEnd();
             var before = TrySnapshot();
             var callStart = _clock.UtcNow;
             int attempt;
@@ -551,10 +564,11 @@ public class SqlAccountFactory : IDisposable
         object app = _host.CreateApp();
         try
         {
-            var owned = FindStarted(before, before == null ? null : SnapshotWithRetry(), callStart);
+            var after = before == null ? null : SnapshotWithRetry();
+            var owned = FindStarted(before, after, callStart) ?? TakeAttachedLeftover(before, after);
             if (owned != null)
                 lock (_sync)
-                    if (attempt == _attempt) { _appProcess = owned; SaveOwnedRecord(owned); }
+                    if (attempt == _attempt) { _appProcess = owned; PersistOwned(); }
             if (automatic && owned == null)
             {
                 // A person's SQL Account may be open here: a Login could crash it (story 1.1).
@@ -604,7 +618,7 @@ public class SqlAccountFactory : IDisposable
             if (started != null)
             {
                 if (TryEndOwned(started, "ABANDONED_ATTEMPT")) ForgetIfRecorded(started);
-                else lock (_sync) { _appProcess = started; SaveOwnedRecord(started); }    // a restarted API still knows it
+                else lock (_sync) { _appProcess = started; PersistOwned(); }    // a restarted API still knows it
             }
             throw new SqlAccountRecoveryException(SqlAccountErrorCodes.SqlAccountNotResponding,
                 "SQL Account did not answer while logging in; the attempt was abandoned. Close any SQL Account dialog, then try again." + NothingSent);
@@ -772,9 +786,126 @@ public class SqlAccountFactory : IDisposable
     {
         lock (_sync)
         {
-            if (_appProcess == null || _appProcess.Pid != process.Pid || _appProcess.StartTimeUtc != process.StartTimeUtc) return;
-            _appProcess = null;
-            SaveOwnedRecord(null);
+            var removed = false;
+            if (_appProcess != null && Exact(_appProcess, process)) { _appProcess = null; removed = true; }
+            if (_leftovers.RemoveAll(p => Exact(p, process)) > 0) removed = true;
+            if (removed) PersistOwned();    // nothing of ours changed: leave the record (maybe another API's) alone
+        }
+    }
+
+    private static bool Exact(SqlAccountProcessInfo a, SqlAccountProcessInfo b) =>
+        a.Pid == b.Pid && a.StartTimeUtc == b.StartTimeUtc;
+
+    private void KeepAsLeftover(SqlAccountProcessInfo process)
+    {
+        lock (_sync)
+        {
+            if (_appProcess != null && Exact(_appProcess, process)) _appProcess = null;
+            if (!_leftovers.Any(p => Exact(p, process))) _leftovers.Add(process);
+            PersistOwned();
+        }
+    }
+
+    /// <summary>
+    /// No new process appeared and the only SQLACC running is one of our leftovers: the new app attached to it, so it
+    /// counts as started by us again and leaves the list.
+    /// </summary>
+    private SqlAccountProcessInfo? TakeAttachedLeftover(IReadOnlyList<SqlAccountProcessInfo>? before,
+        IReadOnlyList<SqlAccountProcessInfo>? after)
+    {
+        if (before == null || after == null || after.Count != 1 || after.Any(a => !before.Any(b => SameProcess(a, b))))
+            return null;
+        lock (_sync)
+        {
+            var match = _leftovers.FirstOrDefault(p => Exact(p, after[0]));
+            if (match != null) _leftovers.Remove(match);
+            return match;
+        }
+    }
+
+    /// <summary>
+    /// One pass over the leftovers: ends each one CheckEndable allows, drops those that are gone, keeps the rest.
+    /// Never the current app's process. Process calls run outside _sync. True when one was ended.
+    /// </summary>
+    private bool EndLeftovers(string reason, bool sweep = false)
+    {
+        List<SqlAccountProcessInfo> pending;
+        lock (_sync)
+            pending = _leftovers.Where(p => _appProcess == null || !Exact(p, _appProcess)).ToList();
+        var ended = false;
+        foreach (var process in pending)
+        {
+            var why = CheckEndable(process);
+            var gone = why == "not_found";
+            if (why == null)
+            {
+                if (sweep)
+                {
+                    // The list was read before slow process calls: a reset may have started since and attached to
+                    // this process. Stop the pass unless it is still a leftover and no reset or login runs.
+                    lock (_sync)
+                    {
+                        if (_resetting || !_leftovers.Any(p => Exact(p, process))
+                            || (_appProcess != null && Exact(_appProcess, process)))
+                            return ended;
+                        _sweepEnding = true;
+                    }
+                }
+                try
+                {
+                    if (TryEndOwned(process, reason)) { ended = true; gone = true; }
+                }
+                finally
+                {
+                    if (sweep) lock (_sync) { _sweepEnding = false; Monitor.PulseAll(_sync); }
+                }
+            }
+            if (gone) ForgetIfRecorded(process);
+        }
+        return ended;
+    }
+
+    /// <summary>
+    /// Called with _resetting set (so no new sweep end step starts): waits, at most KillGrace, for a sweep end step
+    /// already running, so a new app cannot attach to a process that is being ended.
+    /// </summary>
+    private void WaitForSweepEnd()
+    {
+        lock (_sync)
+        {
+            var deadline = _clock.UtcNow + KillGrace;
+            while (_sweepEnding && _clock.UtcNow < deadline)
+                Monitor.Wait(_sync, WaitSlice);
+        }
+    }
+
+    /// <summary>
+    /// Starts the background sweep unless one runs or nothing is left: about once a second, at most SweepRounds
+    /// rounds, it ends leftovers that have become endable. It pauses while a reset or login runs.
+    /// </summary>
+    private void StartSweep()
+    {
+        lock (_sync)
+        {
+            if (_leftovers.Count == 0 || (_sweep != null && !_sweep.IsCompleted)) return;
+            _sweep = Task.Run(() =>
+            {
+                try
+                {
+                    for (var round = 0; round < SweepRounds; round++)
+                    {
+                        _clock.Sleep(SweepInterval);
+                        bool busy;
+                        lock (_sync)
+                        {
+                            if (_leftovers.Count == 0) return;
+                            busy = _resetting;
+                        }
+                        if (!busy) EndLeftovers("SWEEP", sweep: true);
+                    }
+                }
+                catch { }
+            });
         }
     }
 
@@ -801,8 +932,13 @@ public class SqlAccountFactory : IDisposable
             ended = TryEndOwned(owned, reason);
         if (!release.IsCompleted)
             WaitUntil(_clock.UtcNow + KillGrace, () => release.IsCompleted, release);
-        if (owned != null && Exited())
-            ForgetIfRecorded(owned);
+        if (owned != null)
+        {
+            if (Exited()) ForgetIfRecorded(owned);
+            else KeepAsLeftover(owned);    // e.g. still showing its window: the sweep ends it once it is allowed
+        }
+        if (EndLeftovers(reason)) ended = true;
+        StartSweep();
 
         if (!release.IsCompleted)
         {
@@ -876,19 +1012,32 @@ public class SqlAccountFactory : IDisposable
         if (_app != null) return;
         try
         {
-            // "sqlaccPid:startTicks:apiPid:apiStartTicks". Adopted only when the API that wrote it is no longer running
-            // (another API instance may still use that SQLACC); unknown counts as running. Old or malformed: not owned.
-            var parts = _host.LoadOwnedProcess()?.Split(':');
-            if (parts is { Length: 4 } && int.TryParse(parts[0], out var pid) && TryTicks(parts[1], out var start)
-                && int.TryParse(parts[2], out var apiPid) && TryTicks(parts[3], out var apiStart))
+            // "2|apiPid:apiStartTicks|pid:startTicks;...". Adopted only when the API that wrote it is no longer running
+            // (another API instance may still use those SQLACC); unknown counts as running. Old or malformed: not owned.
+            // Every entry becomes a leftover: the next reset, login or sweep ends it once CheckEndable allows it.
+            var parts = _host.LoadOwnedProcess()?.Split('|');
+            if (parts is not { Length: 3 } || parts[0] != "2" || !TryPidTicks(parts[1], out var apiPid, out var apiStart))
+                return;
+            var entries = new List<SqlAccountProcessInfo>();
+            foreach (var entry in parts[2].Split(';', StringSplitOptions.RemoveEmptyEntries))
             {
-                var self = _host.ApiProcess;
-                var mine = self.Pid == apiPid && self.StartTimeUtc == apiStart;
-                if (mine || _host.IsProcessRunning(apiPid, apiStart) == false)
-                    _appProcess = new SqlAccountProcessInfo(pid, start, _host.CurrentSessionId, false);
+                if (!TryPidTicks(entry, out var pid, out var start)) return;
+                entries.Add(new SqlAccountProcessInfo(pid, start, _host.CurrentSessionId, false));
             }
+            var self = _host.ApiProcess;
+            var mine = self.Pid == apiPid && self.StartTimeUtc == apiStart;
+            if (mine || _host.IsProcessRunning(apiPid, apiStart) == false)
+                lock (_sync) _leftovers.AddRange(entries.Where(e => !_leftovers.Any(p => Exact(p, e))));
         }
         catch { }
+    }
+
+    private static bool TryPidTicks(string text, out int pid, out DateTime start)
+    {
+        var parts = text.Split(':');
+        start = default;
+        pid = 0;
+        return parts.Length == 2 && int.TryParse(parts[0], out pid) && TryTicks(parts[1], out start);
     }
 
     private static bool TryTicks(string text, out DateTime value)
@@ -899,19 +1048,39 @@ public class SqlAccountFactory : IDisposable
         return true;
     }
 
-    /// <summary>Saves or clears the owned-process record; failures only warn.</summary>
-    private void SaveOwnedRecord(SqlAccountProcessInfo? owned)
+    /// <summary>Call inside lock(_sync). Saves _appProcess and the leftovers, or clears the record; failures only warn.</summary>
+    private void PersistOwned()
     {
         try
         {
-            if (owned == null) _host.ClearOwnedProcess();
-            else
-            {
-                var api = _host.ApiProcess;
-                _host.SaveOwnedProcess($"{owned.Pid}:{owned.StartTimeUtc!.Value.Ticks}:{api.Pid}:{api.StartTimeUtc.Ticks}");
-            }
+            var all = _leftovers.ToList();
+            if (_appProcess != null && !all.Any(p => Exact(p, _appProcess))) all.Insert(0, _appProcess);
+            if (all.Count == 0) { _host.ClearOwnedProcess(); return; }
+            var api = _host.ApiProcess;
+            _host.SaveOwnedProcess($"2|{api.Pid}:{api.StartTimeUtc.Ticks}|"
+                + string.Join(";", all.Select(p => $"{p.Pid}:{p.StartTimeUtc!.Value.Ticks}")));
         }
         catch (Exception e) { _logger.LogWarning("Could not store the owned SQL Account process record: {Error}", e.GetType().Name); }
+    }
+
+    /// <summary>
+    /// Inside the gate (exception filter of Read and Write). A lost-session error counts as lost. A bare
+    /// COMException 0x8000FFFF gets one small check read on the same app, off-thread, within ProbeLimit: it fails as
+    /// lost or does not answer = lost; it works or fails otherwise = not lost, and the original error goes out as today.
+    /// </summary>
+    private bool IsLost(Exception e)
+    {
+        if (SqlAccountSessionClassifier.IsSessionLost(e)) return true;
+        if (!SqlAccountSessionClassifier.HasGenericComFailure(e)) return false;
+        var app = (object?)_app;
+        if (app == null) return false;
+        var check = Task.Run(() => _host.VerifyConnection(app));
+        if (!WaitBounded(check, ProbeLimit))
+        {
+            check.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            return true;
+        }
+        return check.IsFaulted && SqlAccountSessionClassifier.IsSessionLost(check.Exception);
     }
 
     /// <summary>Call inside lock(_sync).</summary>
@@ -1000,9 +1169,36 @@ public class SqlAccountFactory : IDisposable
         return _app!;
     }
 
+    /// <summary>
+    /// Recovery on: releases the app within DisposeLimit, then gives its process (when this API started it) up to
+    /// DisposeLimit to become endable and ends it; otherwise it stays recorded for the next start. Never throws.
+    /// </summary>
     public void Dispose()
     {
-        _host.Release(_app);
+        if (!_enabled)
+        {
+            _host.Release(_app);
+            return;
+        }
+        try
+        {
+            object? app;
+            SqlAccountProcessInfo? owned;
+            lock (_sync)
+            {
+                app = _app;
+                _app = null;
+                owned = _appProcess;
+            }
+            var release = app == null ? Task.CompletedTask : Task.Run(() => { try { _host.Release(app); } catch { } });
+            WaitUntil(_clock.UtcNow + DisposeLimit, () => release.IsCompleted, release);
+            if (owned == null) return;
+            WaitUntil(_clock.UtcNow + DisposeLimit, () => CheckEndable(owned) is null or "not_found", release);
+            var why = CheckEndable(owned);
+            if (why == "not_found" || (why == null && TryEndOwned(owned, "DISPOSE"))) ForgetIfRecorded(owned);
+            else KeepAsLeftover(owned);
+        }
+        catch { }
     }
 
     public void Release()

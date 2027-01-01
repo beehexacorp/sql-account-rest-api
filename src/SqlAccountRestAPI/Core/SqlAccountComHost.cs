@@ -48,8 +48,8 @@ public interface ISqlAccountComHost
     /// <summary>Whether the process with this PID and start time runs; null when it cannot be determined.</summary>
     bool? IsProcessRunning(int pid, DateTime startTimeUtc);
     /// <summary>
-    /// The stored owned-process record ("sqlaccPid:startTicks:apiPid:apiStartTicks"), or null when there is no file.
-    /// Throws when unreadable.
+    /// The stored owned-process record ("2|apiPid:apiStartTicks|pid:startTicks;pid:startTicks"), or null when there
+    /// is no file. Throws when unreadable.
     /// </summary>
     string? LoadOwnedProcess();
     void SaveOwnedProcess(string value);
